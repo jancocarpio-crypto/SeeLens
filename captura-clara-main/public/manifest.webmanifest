@@ -1,0 +1,11 @@
+{
+  "name": "Mirror — Grabador de pantalla",
+  "short_name": "Mirror",
+  "description": "Graba tu pantalla, audio y cámara directamente en tu navegador.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#17161c",
+  "theme_color": "#17161c",
+  "lang": "es",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
