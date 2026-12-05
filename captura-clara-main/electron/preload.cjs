@@ -1,0 +1,50 @@
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("desktopBridge", {
+  isDesktop: true,
+  startLiveCapture: () => ipcRenderer.invoke("desktop:start-live-capture"),
+  canCaptureBehindWindow: () => ipcRenderer.invoke("desktop:can-capture-behind-window"),
+  onLiveFrame: (callback) => {
+    const listener = (_event, frame) => callback(new Uint8Array(frame));
+    ipcRenderer.on("desktop:live-frame", listener);
+    return () => ipcRenderer.removeListener("desktop:live-frame", listener);
+  },
+  onWindowInteraction: (callback) => {
+    const listener = (_event, moving) => callback(moving === true);
+    ipcRenderer.on("desktop:window-interaction", listener);
+    return () => ipcRenderer.removeListener("desktop:window-interaction", listener);
+  },
+  ocrImage: (dataUrl) => ipcRenderer.invoke("ocr-image", dataUrl),
+  translateLines: (lines, sourceLanguage, mode) =>
+    ipcRenderer.invoke("desktop:translate-lines", lines, sourceLanguage, mode),
+  setTranslationMode: (mode) => ipcRenderer.send("desktop:set-translation-mode", mode),
+  setWindowShape: (rects) => ipcRenderer.send("desktop:set-window-shape", rects),
+  listOfflinePacks: () => ipcRenderer.invoke("desktop:offline-list-packs"),
+  downloadOfflinePack: (packId) => ipcRenderer.invoke("desktop:offline-download-pack", packId),
+  deleteOfflinePack: (packId) => ipcRenderer.invoke("desktop:offline-delete-pack", packId),
+  onOfflineDownloadProgress: (callback) => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on("desktop:offline-download-progress", listener);
+    return () => ipcRenderer.removeListener("desktop:offline-download-progress", listener);
+  },
+  minimize: () => ipcRenderer.send("desktop:minimize"),
+  close: () => ipcRenderer.send("desktop:close"),
+  setTranslationEnabled: (enabled) => ipcRenderer.send("desktop:set-translation-enabled", enabled),
+  setTranslationPanelBounds: (bounds) => ipcRenderer.send("desktop:set-translation-panel-bounds", bounds),
+  startRecordingSave: (fileName, extension) =>
+    ipcRenderer.invoke("desktop:recording-save-start", fileName, extension),
+  writeRecordingChunk: (id, chunk) =>
+    ipcRenderer.invoke("desktop:recording-save-chunk", id, chunk),
+  finishRecordingSave: (id) =>
+    ipcRenderer.invoke("desktop:recording-save-finish", id),
+  abortRecordingSave: (id) =>
+    ipcRenderer.invoke("desktop:recording-save-abort", id),
+    getInstallStamp: () => {
+    try {
+      return String(Math.floor(require("fs").statSync(process.execPath).mtimeMs));
+    } catch {
+      return "default";
+    }
+  },
+
+});
