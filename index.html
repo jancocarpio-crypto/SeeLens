@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SeeLens — Traductor de Pantalla en Tiempo Real y Captura para Windows</title>
+  <meta name="description" content="Descarga SeeLens gratis para Windows. Traduce textos de videos, juegos y ventanas flotantes en tiempo real (Online y Offline) y captura áreas en JPG al instante." />
+  <meta name="keywords" content="SeeLens, traductor de pantalla, traducir videojuegos windows, traductor offline, captura de pantalla flotante, grabar pantalla" />
+  <meta name="robots" content="index, follow" />
+
+  <!-- Reemplaza PEGA_AQUI_TU_CODIGO_DE_VERIFICACION cuando Google Search Console te dé tu etiqueta -->
+  <meta name="google-site-verification" content="PEGA_AQUI_TU_CODIGO_DE_VERIFICACION" />
+
+  <style>
+    :root {
+      --bg: #09090b;
+      --card: #121216;
+      --border: #27272a;
+      --text: #fafafa;
+      --muted: #a1a1aa;
+      --accent: #f59e0b;
+      --accent-hover: #fbbf24;
+      --rose: #f43f5e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #18181f 0%, var(--bg) 65%);
+      color: var(--text);
+      line-height: 1.6;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem;
+      width: 100%;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .logo {
+      font-size: 1.35rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .logo span { color: var(--accent); }
+    .badge {
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      padding: 0.25rem 0.7rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .hero {
+      text-align: center;
+      padding: 4rem 0 3rem;
+    }
+    .hero h1 {
+      font-size: clamp(2rem, 5vw, 3.1rem);
+      font-weight: 800;
+      line-height: 1.15;
+      letter-spacing: -0.03em;
+      margin-bottom: 1.25rem;
+    }
+    .hero p {
+      color: var(--muted);
+      font-size: 1.1rem;
+      max-width: 640px;
+      margin: 0 auto 2.25rem;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 1rem;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #09090b;
+      font-weight: 700;
+      font-size: 1rem;
+      padding: 0.95rem 1.85rem;
+      border-radius: 0.75rem;
+      border: none;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.6rem;
+      transition: transform 0.15s ease, background 0.15s ease;
+      box-shadow: 0 10px 25px -5px rgba(245, 158, 11, 0.35);
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      transform: translateY(-2px);
+    }
+    .btn-secondary {
+      background: rgba(244, 63, 94, 0.12);
+      color: #fda4af;
+      border: 1px solid rgba(244, 63, 94, 0.35);
+      font-weight: 600;
+      font-size: 0.95rem;
+      padding: 0.95rem 1.4rem;
+      border-radius: 0.75rem;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      transition: background 0.15s ease;
+    }
+    .btn-secondary:hover { background: rgba(244, 63, 94, 0.22); }
+    .meta-info {
+      margin-top: 1rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .features {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1.25rem;
+      margin: 2.5rem 0;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      padding: 1.5rem;
+    }
+    .card h3 {
+      font-size: 1.05rem;
+      margin-bottom: 0.5rem;
+      color: #fff;
+    }
+    .card p {
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .note-box {
+      background: #141419;
+      border-left: 3px solid var(--accent);
+      padding: 1.1rem 1.25rem;
+      border-radius: 0.5rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin-top: 2rem;
+    }
+    .note-box strong { color: #fff; }
+    footer {
+      margin-top: auto;
+      text-align: center;
+      padding: 2rem 1rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="logo">See<span>Lens</span></div>
+      <span class="badge">Versión 1.1.2 · Windows 10 / 11 (64-bit)</span>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>Traduce cualquier pantalla, video o juego al instante</h1>
+        <p>
+          <strong>SeeLens</strong> es una herramienta ligera y gratuita para Windows con lente flotante en tiempo real (Online y Offline), captura instantánea en JPG y grabación de área.
+        </p>
+
+        <div class="actions">
+          <button id="downloadBtn" class="btn-primary" type="button">
+            ⬇ Descargar SeeLens 1.1.2 (Gratis)
+          </button>
+          <a href="https://ko-fi.com" target="_blank" rel="noopener noreferrer" class="btn-secondary">
+            ♥ Apoyar proyecto en Ko-fi
+          </a>
+        </div>
+        <div class="meta-info" id="statusMsg">
+          Instalador oficial para Windows (64-bit) · 100 % Gratuito
+        </div>
+      </section>
+
+      <section class="features">
+        <div class="card">
+          <h3>🌐 Traducción Online y Offline</h3>
+          <p>Enfoca cualquier recuadro sobre subtítulos, videojuegos, mangas o documentos y tradúcelos al instante, incluso sin conexión a internet.</p>
+        </div>
+        <div class="card">
+          <h3>📸 Captura Instantánea en JPG</h3>
+          <p>Congela cualquier región de tu pantalla, previsualiza el recorte con opción de traducción y guárdalo en formato JPG ligero.</p>
+        </div>
+        <div class="card">
+          <h3>🎥 Grabación de Área Flotante</h3>
+          <p>Graba ventanas o zonas específicas de tu escritorio de forma fluida mientras superpones la traducción en vivo.</p>
+        </div>
+      </section>
+
+      <div class="note-box">
+        <strong>Nota de instalación en Windows:</strong> Al ejecutar <code>SeeLens-Setup-1.1.2-x64.exe</code> por primera vez, Windows Defender SmartScreen puede mostrar un aviso preventivo por ser un software nuevo independiente. Haz clic en <strong>"Más información"</strong> y luego en <strong>"Ejecutar de todas formas"</strong> para completar la instalación.
+      </div>
+    </main>
+
+    <footer>
+      © 2026 <strong>SeeLens</strong> · Desarrollado por <a href="https://github.com" target="_blank" rel="noopener noreferrer">jancocarpio-crypto</a>
+    </footer>
+  </div>
+
+  <script>
+    document.getElementById("downloadBtn").addEventListener("click", function () {
+      const monetagUrl = "https://uplcm.com";
+      const installerUrl = "https://github.com";
+
+      // 1. Abrir enlace de monetización Monetag en nueva pestaña
+      window.open(monetagUrl, "_blank", "noopener,noreferrer");
+
+      // 2. Iniciar descarga directa del instalador SeeLens
+      document.getElementById("statusMsg").textContent = "Iniciando descarga de SeeLens-Setup-1.1.2-x64.exe...";
+      setTimeout(function () {
+        window.location.href = installerUrl;
+      }, 600);
+    });
+  </script>
+</body>
+</html>
