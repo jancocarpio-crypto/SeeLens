@@ -9,6 +9,7 @@ import type {
 } from "@/types/desktop";
 import {
   OCR_INTERVAL_MS,
+  canvasSignature,
   createInvertedOcrCopy,
   guessSourceLanguage,
   hasDarkOcrRegions,
@@ -31,6 +32,9 @@ type Session = {
   busy: boolean;
   rerunRequested: boolean;
 };
+
+// Tiempo máximo que se espera a que la imagen deje de cambiar (por ejemplo, un video en reproducción).
+const MAX_STABILITY_WAIT_MS = 3000;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
@@ -70,6 +74,9 @@ export function useScreenTranslation(
   const sourceLanguageCacheRef = useRef(new Map<string, string>());
   const targetLanguageCacheRef = useRef(new Map<string, string>());
   const runRef = useRef<() => Promise<void>>(async () => undefined);
+  const lastSignatureRef = useRef<string>("");
+  const candidateSignatureRef = useRef<string>("");
+  const waitingSinceRef = useRef<number>(0);
 
   const appendDiagnostic = useCallback((entry: Omit<OcrDiagnostic, "id" | "time">) => {
     const diagnostic = {
@@ -136,7 +143,34 @@ export function useScreenTranslation(
         setStatus("Escaneando área...");
         return;
       }
-
+      const currentSignature = canvasSignature(image);
+      const forceScan = session.rerunRequested;
+      if (!forceScan && currentSignature && lastSignatureRef.current !== "") {
+        if (currentSignature === lastSignatureRef.current) {
+          updateDiagnostic(diagnosticId, {
+            ocr: "Windows.Media.Ocr: omitido (sin cambios en el área)",
+            translation: "Traducción: reutilizada desde caché/estado actual",
+          });
+          setStatus("");
+          return;
+        }
+        // La imagen cambió: se espera a verla igual en dos lecturas seguidas (o 3 s como máximo).
+        if (waitingSinceRef.current === 0) waitingSinceRef.current = Date.now();
+        const isStable = currentSignature === candidateSignatureRef.current;
+        const waitedTooLong = Date.now() - waitingSinceRef.current >= MAX_STABILITY_WAIT_MS;
+        if (!isStable && !waitedTooLong) {
+          candidateSignatureRef.current = currentSignature;
+          updateDiagnostic(diagnosticId, {
+            ocr: "Windows.Media.Ocr: en espera (la pantalla está cambiando)",
+            translation: "Traducción: pendiente",
+          });
+          return;
+        }
+      }
+      candidateSignatureRef.current = currentSignature;
+      waitingSinceRef.current = 0;
+      lastSignatureRef.current = currentSignature;
+      
       const dataUrl = image.toDataURL("image/png");
       const bridge = window.desktopBridge;
       if (!bridge) throw new Error("Windows.Media.Ocr solo está disponible en la aplicación Electron para Windows.");
@@ -172,11 +206,11 @@ export function useScreenTranslation(
         return [{ ...line, text: cleanedText }];
       });
       const lines = ocrLines.filter((line) => {
-        if (line.rect.height < 14) return false;
+        if (line.rect.height < 10) return false;
         const characters = Array.from(line.text.replace(/\s/gu, ""));
         const letterCount = characters.filter((character) => /\p{L}/u.test(character)).length;
         const nonLetterRatio = (characters.length - letterCount) / Math.max(1, characters.length);
-        return letterCount >= 4 && nonLetterRatio <= 0.35;
+        return letterCount >= 3 && nonLetterRatio <= 0.3;
       });
       const recognized = normalizeOcrText(lines.map((line) => line.text).join(" "));
       recognizedText = recognized;
@@ -204,9 +238,26 @@ export function useScreenTranslation(
         return;
       }
 
-      const pendingLines = [...new Set(lines
-        .map((line) => line.text)
-        .filter((lineText) => !translationCacheRef.current.has(lineText)))];
+    const skippedLines: string[] = [];
+    const pendingLines = [...new Set(lines
+      .map((line) => line.text)
+      .filter((lineText) => {
+        if (translationCacheRef.current.has(lineText)) return false;
+        const trimmed = lineText.trim();
+        const letterCount = (trimmed.match(/\p{L}/gu) ?? []).length;
+        const isAlreadySpanish = false;
+        if (!trimmed || letterCount < 2 || isAlreadySpanish) {
+          skippedLines.push(lineText);
+          return false;
+        }
+        return true;
+      }))];
+
+    for (const skipped of skippedLines) {
+      translationCacheRef.current.set(skipped, skipped);
+      sourceLanguageCacheRef.current.set(skipped, sourceLanguage === "und" ? "es" : sourceLanguage);
+      targetLanguageCacheRef.current.set(skipped, "es");
+    }
       if (pendingLines.length > 0) {
         setStatus("Traduciendo texto detectado…");
         translationStarted = true;
@@ -260,6 +311,8 @@ export function useScreenTranslation(
       setIsTranslated(resultLines.length > 0);
     } catch (error) {
       const message = errorText(error);
+      // Si algo falló (por ejemplo un 429 de Google), se vuelve a intentar a los 5 segundos.
+      window.setTimeout(() => { lastSignatureRef.current = ""; }, 5000);
       if (session.active) {
         if (!ocrStarted) {
           updateDiagnostic(diagnosticId, {
@@ -294,15 +347,17 @@ export function useScreenTranslation(
   }, [videoRef, cropRef, liveCanvasRef, remoteFallbackAllowed, translationMode, appendDiagnostic, updateDiagnostic]);
   runRef.current = run;
 
-  useEffect(() => {
+    useEffect(() => {
+    lastSignatureRef.current = "";
     translationCacheRef.current.clear();
     sourceLanguageCacheRef.current.clear();
     targetLanguageCacheRef.current.clear();
     if (sessionRef.current?.active) void runRef.current();
-  }, [translationMode]);
+  }, [translationMode, remoteFallbackAllowed]);
 
   const toggle = useCallback((on: boolean) => {
     release();
+    lastSignatureRef.current = "";
     setEnabled(on);
     setText("");
     setDetectedText("");
@@ -327,7 +382,8 @@ export function useScreenTranslation(
     void run();
   }, [release, run]);
 
-  const translateNow = useCallback(() => {
+    const translateNow = useCallback(() => {
+    lastSignatureRef.current = "";
     const session = sessionRef.current;
     if (session?.busy) {
       session.rerunRequested = true;
@@ -335,7 +391,8 @@ export function useScreenTranslation(
     }
     void run();
   }, [run]);
-  const clearOverlays = useCallback(() => {
+    const clearOverlays = useCallback(() => {
+    lastSignatureRef.current = "";
     setTranslatedLines([]);
   }, []);
 

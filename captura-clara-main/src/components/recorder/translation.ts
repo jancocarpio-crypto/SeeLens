@@ -160,3 +160,23 @@ export function languageName(language: string): string {
     return language;
   }
 }
+
+export function canvasSignature(canvas: HTMLCanvasElement): string {
+  const ctx = canvas.getContext("2d");
+  if (!ctx || canvas.width < 1 || canvas.height < 1) return "";
+  const { width, height } = canvas;
+  const data = ctx.getImageData(0, 0, width, height).data;
+  const step = Math.max(4, Math.floor((width * height) / 30000) * 4);
+  let hash = 2166136261;
+
+  for (let i = 0; i < data.length; i += step) {
+    hash ^= data[i] ?? 0;
+    hash = Math.imul(hash, 16777619);
+    hash ^= data[i + 1] ?? 0;
+    hash = Math.imul(hash, 16777619);
+    hash ^= data[i + 2] ?? 0;
+    hash = Math.imul(hash, 16777619);
+  }
+
+  return `${width}x${height}:${hash >>> 0}`;
+}

@@ -47,7 +47,7 @@ async function requestGoogleTranslation(text) {
   url.searchParams.set("dt", "t");
   url.searchParams.set("q", text);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
+  const timeout = setTimeout(() => controller.abort(), 4000);
   try {
     let response;
     try {
@@ -85,7 +85,80 @@ async function requestGoogleTranslation(text) {
     clearTimeout(timeout);
   }
 }
+async function requestGoogleTranslationBatchRaw(lines) {
+  if (lines.length === 1) return [await requestGoogleTranslation(lines[0])];
+  const result = await requestGoogleTranslation(lines.join("\n"));
+  const parts = result.translatedText.split(/\r?\n/).map((part) => part.trim());
+  if (parts.length !== lines.length || parts.some((part) => !part)) return null;
+  return parts.map((translatedText) => ({
+    translatedText,
+    sourceLanguage: result.sourceLanguage,
+    targetLanguage: "es",
+  }));
+}
+const translationDiskCacheLimit = 5000;
+let translationDiskCache;
+let translationDiskCacheTimer;
 
+function translationCacheFile() {
+  return path.join(app.getPath("userData"), "translation-cache.json");
+}
+
+function loadTranslationDiskCache() {
+  if (translationDiskCache) return translationDiskCache;
+  translationDiskCache = new Map();
+  try {
+    const entries = JSON.parse(fs.readFileSync(translationCacheFile(), "utf8"));
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1]?.translatedText === "string") {
+          translationDiskCache.set(entry[0], entry[1]);
+        }
+      }
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("No se pudo leer la caché de traducciones:", error.message);
+  }
+  return translationDiskCache;
+}
+
+// Por privacidad no se guardan líneas largas, con correos o con números largos.
+function isCacheableLine(text) {
+  return text.length <= 120 && !/@/.test(text) && !/\d{5,}/.test(text);
+}
+
+function saveTranslationDiskCacheSoon() {
+  clearTimeout(translationDiskCacheTimer);
+  translationDiskCacheTimer = setTimeout(() => {
+    const entries = [...loadTranslationDiskCache()];
+    fs.promises.writeFile(translationCacheFile(), JSON.stringify(entries), "utf8")
+      .catch((error) => console.warn("No se pudo guardar la caché de traducciones:", error.message));
+  }, 2000);
+}
+
+async function requestGoogleTranslationBatch(lines) {
+  const cache = loadTranslationDiskCache();
+  const results = lines.map((line) => cache.get(line) ?? null);
+  const missing = results.flatMap((result, index) => (result ? [] : [index]));
+  if (missing.length === 0) return results;
+  const fresh = await requestGoogleTranslationBatchRaw(missing.map((index) => lines[index]));
+  if (!fresh) return null;
+  missing.forEach((originalIndex, position) => {
+    const line = lines[originalIndex];
+    results[originalIndex] = fresh[position];
+    if (isCacheableLine(line)) {
+      cache.delete(line);
+      cache.set(line, {
+        translatedText: fresh[position].translatedText,
+        sourceLanguage: fresh[position].sourceLanguage,
+        targetLanguage: "es",
+      });
+    }
+  });
+  while (cache.size > translationDiskCacheLimit) cache.delete(cache.keys().next().value);
+  saveTranslationDiskCacheSoon();
+  return results;
+}
 function offlineModelCacheRoots(modelId) {
   if (!offlineCacheDir || !Object.values(offlineLanguagePacks).some((pack) => pack.modelId === modelId)) {
     throw new Error("Paquete de idioma no válido.");
@@ -172,7 +245,10 @@ async function loadOfflinePipeline(packId, options = {}) {
   const pack = offlineLanguagePacks[packId];
   if (!pack) throw new Error("Paquete de idioma no válido.");
   const { pipeline } = await getTransformers();
-  const translationPipeline = await pipeline("translation", pack.modelId, options);
+  const translationPipeline = await pipeline("translation", pack.modelId, {
+    ...options,
+    session_options: { intraOpNumThreads: 2, interOpNumThreads: 1 },
+  });
   offlinePipelines.set(packId, translationPipeline);
   return translationPipeline;
 }
@@ -191,7 +267,7 @@ async function translateOffline(text, sourceLanguage) {
   const translator = await loadOfflinePipeline(selectedPackId, { local_files_only: true });
   const output = await translator(text, {
     repetition_penalty: 1.3,
-    max_new_tokens: 256,
+    max_new_tokens: Math.max(24, Math.min(256, Math.ceil(text.length / 2))),
   });
   const result = Array.isArray(output) ? output[0] : undefined;
   if (!result || typeof result.translation_text !== "string") {
@@ -417,7 +493,9 @@ $scaledHeight = $imageHeight * 2
 $scaledBitmap = [System.Drawing.Bitmap]::new($scaledWidth, $scaledHeight)
 $graphics = [System.Drawing.Graphics]::FromImage($scaledBitmap)
 try {
-  $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+  $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+  $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
   $graphics.DrawImage($sourceImage, 0, 0, $scaledWidth, $scaledHeight)
   $scaledBitmap.Save($scaledImagePath, [System.Drawing.Imaging.ImageFormat]::Png)
 } finally {
@@ -457,7 +535,7 @@ foreach ($availableLanguage in $availableLanguages) {
   if (-not $language.Script) {
     $nonLatin = $availableLanguage.LanguageTag -match '^(ru|bg|uk|be|mk|sr|kk|ky|mn|ja|zh|ko|ar|fa|ur|he|yi|th|hi|bn|ta|te|kn|ml|gu|pa|si|my|km|lo|am|ne|ps|bo|ug|hy|ka|el)(-|$)'
   }
-  if (($nonLatin -or $isPrimaryLatin) -and $selectedTags -notcontains $availableLanguage.LanguageTag) {
+    if ($isPrimaryLatin -and $selectedTags -notcontains $availableLanguage.LanguageTag) {
     [void]$selectedLanguages.Add($language)
     $selectedTags += $availableLanguage.LanguageTag
   }
@@ -489,38 +567,82 @@ function Test-RectOverlap($first, $second) {
   if ($smallerArea -le 0) { return $false }
   return (($intersection / $smallerArea) -gt 0.6)
 }
+function Get-LineScore($text) {
+  $compact = [regex]::Replace([string]$text, '\\s', '')
+  if ($compact.Length -eq 0) { return 0.0 }
+  $letters = [regex]::Matches($compact, '\\p{L}').Count
+  $junk = [regex]::Matches($compact, '[#\\[\\]{}|\u2022\u00B7<>~^_]').Count
+  $mixedDigits = [regex]::Matches($compact, '(?<=\\p{L})\\d|\\d(?=\\p{L})').Count
+  return ([double]$letters - 2.0 * $junk - 1.5 * $mixedDigits) / [double]$compact.Length
+}
+function New-WordsSegment($segmentWords) {
+  $items = @($segmentWords)
+  if ($items.Count -eq 0) { return $null }
+  $segLeft = ($items | ForEach-Object { $_.BoundingRect.X } | Measure-Object -Minimum).Minimum
+  $segTop = ($items | ForEach-Object { $_.BoundingRect.Y } | Measure-Object -Minimum).Minimum
+  $segRight = ($items | ForEach-Object { $_.BoundingRect.X + $_.BoundingRect.Width } | Measure-Object -Maximum).Maximum
+  $segBottom = ($items | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height } | Measure-Object -Maximum).Maximum
+  return [PSCustomObject]@{
+    text = (($items | ForEach-Object { $_.Text }) -join ' ')
+    rect = [PSCustomObject]@{
+      x = [double]$segLeft
+      y = [double]$segTop
+      width = [double]($segRight - $segLeft)
+      height = [double]($segBottom - $segTop)
+    }
+  }
+}  
 $mergedLines = New-Object System.Collections.ArrayList
 foreach ($engineEntry in $engines) {
   $result = Wait-WinRtOperation ($engineEntry.Engine.RecognizeAsync($bitmap)) $resultType
   foreach ($line in $result.Lines) {
     $words = @($line.Words)
     if ($words.Count -eq 0 -or [string]::IsNullOrWhiteSpace($line.Text)) { continue }
-    $left = ($words | ForEach-Object { $_.BoundingRect.X } | Measure-Object -Minimum).Minimum
-    $top = ($words | ForEach-Object { $_.BoundingRect.Y } | Measure-Object -Minimum).Minimum
-    $right = ($words | ForEach-Object { $_.BoundingRect.X + $_.BoundingRect.Width } | Measure-Object -Maximum).Maximum
-    $bottom = ($words | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height } | Measure-Object -Maximum).Maximum
-    $rect = [PSCustomObject]@{
-      x = [double]$left
-      y = [double]$top
-      width = [double]($right - $left)
-      height = [double]($bottom - $top)
-    }
-    $isDuplicate = $false
-    $hasCyrillic = [regex]::IsMatch($line.Text, '[\u0400-\u052F]')
-    $candidate = [PSCustomObject]@{ text = $line.Text; rect = $rect }
-    for ($index = 0; $index -lt $mergedLines.Count; $index++) {
-      $existing = $mergedLines[$index]
-      if (Test-RectOverlap $rect $existing.rect) {
-        $existingHasCyrillic = [regex]::IsMatch($existing.text, '[\u0400-\u052F]')
-        if ($hasCyrillic -and -not $existingHasCyrillic) {
-          $mergedLines[$index] = $candidate
-        }
-        $isDuplicate = $true
-        break
+        $avgHeight = ($words | ForEach-Object { $_.BoundingRect.Height } | Measure-Object -Average).Average
+    $segments = New-Object System.Collections.ArrayList
+    $currentWords = New-Object System.Collections.ArrayList
+    foreach ($word in $words) {
+      $isSeparator = [regex]::IsMatch($word.Text, '^[\\|\\[\\]{}#\u2022\u00B7\u00A6/\\\\_~<>]+$')
+      if ($isSeparator) {
+        $seg = New-WordsSegment $currentWords
+        if ($seg) { [void]$segments.Add($seg) }
+        $currentWords = New-Object System.Collections.ArrayList
+        continue
       }
+      if ($currentWords.Count -gt 0) {
+        $prev = $currentWords[$currentWords.Count - 1]
+        $gap = $word.BoundingRect.X - ($prev.BoundingRect.X + $prev.BoundingRect.Width)
+        if ($gap -gt ($avgHeight * 0.9)) {
+          $seg = New-WordsSegment $currentWords
+          if ($seg) { [void]$segments.Add($seg) }
+          $currentWords = New-Object System.Collections.ArrayList
+        }
+      }
+      [void]$currentWords.Add($word)
     }
-    if (-not $isDuplicate) {
-      [void]$mergedLines.Add($candidate)
+    $seg = New-WordsSegment $currentWords
+    if ($seg) { [void]$segments.Add($seg) }
+
+    foreach ($candidate in $segments) {
+      $rect = $candidate.rect
+      $isDuplicate = $false
+      $hasCyrillic = [regex]::IsMatch($candidate.text, '[\\u0400-\\u052F]')
+      for ($index = 0; $index -lt $mergedLines.Count; $index++) {
+        $existing = $mergedLines[$index]
+        if (Test-RectOverlap $rect $existing.rect) {
+          $existingHasCyrillic = [regex]::IsMatch($existing.text, '[\\u0400-\\u052F]')
+          $candidateBetter = (Get-LineScore $candidate.text) -gt ((Get-LineScore $existing.text) + 0.05)
+          $existingLooksClean = (Get-LineScore $existing.text) -ge 0.6
+          if (($hasCyrillic -and -not $existingHasCyrillic -and -not $existingLooksClean) -or (-not $hasCyrillic -and -not $existingHasCyrillic -and $candidateBetter)) {
+            $mergedLines[$index] = $candidate
+          }
+          $isDuplicate = $true
+          break
+        }
+      }
+      if (-not $isDuplicate) {
+        [void]$mergedLines.Add($candidate)
+      }
     }
   }
 }
@@ -636,22 +758,52 @@ $output = [PSCustomObject]@{
     if (!["auto", "online", "offline"].includes(mode)) {
       throw new Error("El modo de traducción no es válido.");
     }
-    return Promise.all(lines.map(async (line) => {
-      if (mode === "offline") return translateOffline(line, sourceLanguage);
-      if (mode === "online") return requestGoogleTranslation(line);
-      if (Date.now() < googleTranslateCooldownUntil) {
-        return translateOffline(line, sourceLanguage);
-      }
+    const batchSize = 3;
+    const translatedResults = [];
+    if (mode !== "offline" && !(mode === "auto" && Date.now() < googleTranslateCooldownUntil)) {
       try {
-        return await requestGoogleTranslation(line);
+        const batched = [];
+        for (let start = 0; start < lines.length;) {
+          let end = start;
+          let size = 0;
+          while (end < lines.length && end - start < 15 && size + lines[end].length <= 1200) {
+            size += lines[end].length + 1;
+            end += 1;
+          }
+          if (end === start) end = start + 1;
+          const chunkResults = await requestGoogleTranslationBatch(lines.slice(start, end));
+          start = end;
+          if (!chunkResults) break;
+          batched.push(...chunkResults);
+        }
+        if (batched.length === lines.length) return batched;
       } catch (error) {
-        if (error?.status === 429 || error?.offlineFallback) {
-          googleTranslateCooldownUntil = Date.now() + googleTranslateCooldownMs;
+        if (mode === "online" || !(error?.status === 429 || error?.offlineFallback)) throw error;
+        googleTranslateCooldownUntil = Date.now() + googleTranslateCooldownMs;
+      }
+    }
+    for (let index = 0; index < lines.length; index += batchSize) {
+      const batch = lines.slice(index, index + batchSize);
+      const batchResults = await Promise.all(batch.map(async (line) => {
+        if (mode === "offline") return translateOffline(line, sourceLanguage);
+        if (mode === "online") return requestGoogleTranslation(line);
+        if (Date.now() < googleTranslateCooldownUntil) {
           return translateOffline(line, sourceLanguage);
         }
-        throw error;
-      }
-    }));
+        try {
+          return await requestGoogleTranslation(line);
+        } catch (error) {
+          if (error?.status === 429 || error?.offlineFallback) {
+            googleTranslateCooldownUntil = Date.now() + googleTranslateCooldownMs;
+            return translateOffline(line, sourceLanguage);
+          }
+          throw error;
+        }
+      }));
+      translatedResults.push(...batchResults);
+    }
+
+    return translatedResults;
   });
   ipcMain.on("desktop:set-translation-mode", (event, mode) => {
     if (!isMainWindowSender(event)) return;
@@ -765,6 +917,19 @@ $output = [PSCustomObject]@{
   });
   ipcMain.on("desktop:close", (event) => {
     if (isMainWindowSender(event)) mainWindow.close();
+  });
+  ipcMain.on("desktop:get-install-stamp", (event) => {
+    if (!isMainWindowSender(event)) {
+      event.returnValue = "default";
+      return;
+    }
+    try {
+      const stats = fs.statSync(app.getPath("exe"));
+      const createdMs = stats.birthtimeMs && stats.birthtimeMs > 0 ? stats.birthtimeMs : stats.mtimeMs;
+      event.returnValue = String(Math.floor(createdMs));
+    } catch {
+      event.returnValue = "default";
+    }
   });
   ipcMain.handle("desktop:recording-save-start", async (event, fileName, extension) => {
     if (!isMainWindowSender(event)) throw new Error("Solicitud de guardado no autorizada.");

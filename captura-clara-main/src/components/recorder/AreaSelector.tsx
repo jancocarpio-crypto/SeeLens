@@ -26,6 +26,71 @@ const positions = [
   { value: "bottom-right", label: "Abajo-Derecha", icon: ArrowDownRight },
 ] as const;
 
+let measureContext: CanvasRenderingContext2D | null = null;
+
+function measureTextWidth(text: string, fontSize: number): number {
+  if (!measureContext) measureContext = document.createElement("canvas").getContext("2d");
+  if (!measureContext) return text.length * fontSize * 0.55;
+  measureContext.font = `600 ${fontSize}px "Segoe UI", sans-serif`;
+  return measureContext.measureText(text).width;
+}
+
+function wrapText(text: string, fontSize: number, maxWidth: number): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  const wrapped: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const test = current ? `${current} ${word}` : word;
+    if (!current || measureTextWidth(test, fontSize) <= maxWidth) {
+      current = test;
+    } else {
+      wrapped.push(current);
+      current = word;
+    }
+  }
+  if (current) wrapped.push(current);
+  return wrapped.length > 0 ? wrapped : [text];
+}
+
+// Por cada etiqueta calcula, en unidades de la imagen:
+// - fontHeight: altura de texto típica de su fila (mediana), para que todas las etiquetas
+//   de una misma fila tengan la misma letra aunque el OCR mida distinto por g, y, p, etc.
+// - freeWidth: espacio libre hasta la etiqueta vecina de la derecha, para no pisarla.
+function rowMetrics(lines: DesktopTranslatedLine[], line: DesktopTranslatedLine, imageWidth: number) {
+  const centerY = line.rect.y + line.rect.height / 2;
+  const sameRow = lines.filter((other) => Math.abs(other.rect.y + other.rect.height / 2 - centerY) <= line.rect.height * 0.6);
+  const heights = sameRow.map((other) => other.rect.height).sort((first, second) => first - second);
+  const fontHeight = heights[Math.floor(heights.length / 2)] ?? line.rect.height;
+  const rightEdge = line.rect.x + line.rect.width;
+  const nextLeft = sameRow
+    .filter((other) => other !== line && other.rect.x >= rightEdge - 2)
+    .reduce((min, other) => Math.min(min, other.rect.x), imageWidth);
+  return { fontHeight, freeWidth: Math.max(line.rect.width, nextLeft - line.rect.x - 6) };
+}
+
+// Calcula tamaño de letra, ancho y líneas para que la traducción quepa SIN recortarse.
+function fitTranslationLabel(text: string, boxWidth: number, boxHeight: number, maxWidth: number, fontHeight = boxHeight) {
+  const padding = 8;
+  const baseSize = Math.max(11, Math.min(48, Math.round(fontHeight * 0.8)));
+  const minSize = Math.max(9, Math.round(baseSize * 0.65));
+  const allowedWidth = Math.max(boxWidth, maxWidth);
+
+  let size = baseSize;
+  while (size > minSize && measureTextWidth(text, size) + padding > allowedWidth) size -= 1;
+
+  let lines = [text];
+  if (measureTextWidth(text, size) + padding > allowedWidth) {
+    lines = wrapText(text, size, allowedWidth - padding).slice(0, 3);
+  }
+  const textWidth = Math.max(...lines.map((line) => measureTextWidth(line, size)));
+  const width = Math.min(allowedWidth, Math.max(boxWidth, Math.ceil(textWidth + padding)));
+  const lineStep = Math.round(size * 1.2);
+  const height = Math.max(boxHeight, lines.length * lineStep + 4);
+  return { fontSize: size, width, height, lineStep, lines };
+}
+
+// Color de fondo: se muestrea un anillo ALREDEDOR del texto (no encima de las letras)
+// y se usa el color más frecuente, para que el parche no salga azulado/grisáceo.
 function samplePatchColors(
   canvas: HTMLCanvasElement | null,
   rect: DesktopTranslatedLine["rect"],
@@ -36,36 +101,55 @@ function samplePatchColors(
   const context = canvas.getContext("2d");
   if (!context) return fallback;
 
-  const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(rect.x / imageSize.width * canvas.width)));
-  const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(rect.y / imageSize.height * canvas.height)));
-  const width = Math.max(1, Math.min(canvas.width - x, Math.ceil(rect.width / imageSize.width * canvas.width)));
-  const height = Math.max(1, Math.min(canvas.height - y, Math.ceil(rect.height / imageSize.height * canvas.height)));
-  const border = Math.max(1, Math.min(3, Math.round(Math.min(width, height) * 0.1)));
-  const regions = [
-    { x, y, width, height: Math.min(border, height) },
-    { x, y: Math.max(y, y + height - border), width, height: Math.min(border, height) },
-    { x, y: y + border, width: Math.min(border, width), height: Math.max(1, height - border * 2) },
-    { x: Math.max(x, x + width - border), y: y + border, width: Math.min(border, width), height: Math.max(1, height - border * 2) },
+  const scaleX = canvas.width / imageSize.width;
+  const scaleY = canvas.height / imageSize.height;
+  const x = Math.floor(rect.x * scaleX);
+  const y = Math.floor(rect.y * scaleY);
+  const width = Math.max(1, Math.ceil(rect.width * scaleX));
+  const height = Math.max(1, Math.ceil(rect.height * scaleY));
+  const margin = 3;
+  const clamp = (value: number, max: number) => Math.max(0, Math.min(max, value));
+  const strips = [
+    { x: x - margin, y: y - margin, width: width + margin * 2, height: margin },
+    { x: x - margin, y: y + height, width: width + margin * 2, height: margin },
+    { x: x - margin, y, width: margin, height },
+    { x: x + width, y, width: margin, height },
   ];
-  let red = 0;
-  let green = 0;
-  let blue = 0;
-  let count = 0;
-  for (const region of regions) {
-    const pixels = context.getImageData(region.x, region.y, region.width, region.height).data;
+
+  const buckets = new Map<number, { count: number; red: number; green: number; blue: number }>();
+  let total = 0;
+  for (const strip of strips) {
+    const sx = clamp(strip.x, canvas.width - 1);
+    const sy = clamp(strip.y, canvas.height - 1);
+    const sw = Math.min(canvas.width - sx, strip.width - (sx - strip.x));
+    const sh = Math.min(canvas.height - sy, strip.height - (sy - strip.y));
+    if (sw < 1 || sh < 1) continue;
+    const pixels = context.getImageData(sx, sy, sw, sh).data;
     for (let index = 0; index < pixels.length; index += 4) {
       if ((pixels[index + 3] ?? 0) < 10) continue;
-      red += pixels[index] ?? 0;
-      green += pixels[index + 1] ?? 0;
-      blue += pixels[index + 2] ?? 0;
-      count += 1;
+      const red = pixels[index] ?? 0;
+      const green = pixels[index + 1] ?? 0;
+      const blue = pixels[index + 2] ?? 0;
+      const key = ((red >> 4) << 8) | ((green >> 4) << 4) | (blue >> 4);
+      const bucket = buckets.get(key) ?? { count: 0, red: 0, green: 0, blue: 0 };
+      bucket.count += 1;
+      bucket.red += red;
+      bucket.green += green;
+      bucket.blue += blue;
+      buckets.set(key, bucket);
+      total += 1;
     }
   }
-  if (count === 0) return fallback;
+  if (total === 0) return fallback;
 
-  const averageRed = Math.round(red / count);
-  const averageGreen = Math.round(green / count);
-  const averageBlue = Math.round(blue / count);
+  let best: { count: number; red: number; green: number; blue: number } | null = null;
+  for (const bucket of buckets.values()) {
+    if (!best || bucket.count > best.count) best = bucket;
+  }
+  if (!best) return fallback;
+  const averageRed = Math.round(best.red / best.count);
+  const averageGreen = Math.round(best.green / best.count);
+  const averageBlue = Math.round(best.blue / best.count);
   const luminance = 0.2126 * averageRed + 0.7152 * averageGreen + 0.0722 * averageBlue;
   return {
     backgroundColor: `rgba(${averageRed}, ${averageGreen}, ${averageBlue}, 1)`,
@@ -88,39 +172,23 @@ function drawRecordingTranslations(
     const height = line.rect.height / imageSize.height * canvas.height;
     if (width <= 0 || height <= 0) continue;
 
-    const pixelHeight = height;
-    const fontSize = Math.max(11, Math.min(20, Math.round(pixelHeight * 0.78)));
-    context.font = `600 ${fontSize}px "Segoe UI", sans-serif`;
-    const maxTextWidth = Math.max(1, width - 12);
-    const words = line.translatedText.split(/\s+/);
-    const wrappedLines: string[] = [];
-    let currentLine = "";
-
-    for (const word of words) {
-      const testLine = currentLine ? `${currentLine} ${word}` : word;
-      if (context.measureText(testLine).width <= maxTextWidth || !currentLine) {
-        currentLine = testLine;
-      } else {
-        wrappedLines.push(currentLine);
-        currentLine = word;
-      }
-    }
-    if (currentLine) wrappedLines.push(currentLine);
-
-    const lineStep = Math.round(fontSize * 1.25);
-    const labelWidth = width;
-    const labelHeight = Math.max(height, wrappedLines.length * lineStep + 6);
-
+    const metrics = rowMetrics(lines, line, imageSize.width);
+    const fit = fitTranslationLabel(
+      line.translatedText,
+      width,
+      height,
+      metrics.freeWidth / imageSize.width * canvas.width,
+      metrics.fontHeight / imageSize.height * canvas.height,
+    );
     const colors = samplePatchColors(cleanCanvas, line.rect, imageSize);
     context.fillStyle = colors.backgroundColor;
-    context.fillRect(x, y, labelWidth, labelHeight);
+    context.fillRect(x - 1, y - 1, fit.width + 2, fit.height + 2);
     context.fillStyle = colors.color;
-    context.font = `600 ${fontSize}px "Segoe UI", sans-serif`;
+    context.font = `600 ${fit.fontSize}px "Segoe UI", sans-serif`;
     context.textBaseline = "middle";
-
-    wrappedLines.forEach((txt, idx) => {
-      const lineCenterY = y + (labelHeight / (wrappedLines.length + 1)) * (idx + 1);
-      context.fillText(txt, x + 6, lineCenterY, maxTextWidth);
+    fit.lines.forEach((txt, idx) => {
+      const lineCenterY = y + (fit.height / (fit.lines.length + 1)) * (idx + 1);
+      context.fillText(txt, x + 4, lineCenterY);
     });
   }
 }
@@ -249,7 +317,8 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
         });
       }
     };
-    const drawFrame = () => {
+    let lastRecordingDraw = 0;
+    const drawFrame = (now: number) => {
       if (!active) return;
       const bitmap = pendingBitmap;
       pendingBitmap = null;
@@ -275,11 +344,14 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
           bitmap.close();
         }
       }
-      try {
-        drawRecordingFrame();
-      } catch (error) {
-        console.error("No se pudo componer un fotograma de grabación:", error);
-        setLiveCaptureStatus("No se pudo preparar el canvas de grabación.");
+        if (now - lastRecordingDraw >= 33) {
+        lastRecordingDraw = now;
+        try {
+          drawRecordingFrame();
+        } catch (error) {
+          console.error("No se pudo componer un fotograma de grabación:", error);
+          setLiveCaptureStatus("No se pudo preparar el canvas de grabación.");
+        }
       }
       animationFrame = window.requestAnimationFrame(drawFrame);
     };
@@ -562,8 +634,16 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
             const lineWidth = imageWidth > 0 ? line.rect.width / imageWidth * boxWidth : 80;
             const lineLeft = imageWidth > 0 ? line.rect.x / imageWidth * boxWidth : 0;
             const lineTop = imageHeight > 0 ? line.rect.y / imageHeight * boxHeight : 0;
-            const fontSize = Math.max(11, Math.min(20, Math.round(pixelHeight * 0.78)));
             const patchColors = samplePatchColors(canvasRef.current, line.rect, translation.imageSize);
+            const metrics = rowMetrics(translation.translatedLines, line, imageWidth);
+            const fit = fitTranslationLabel(
+              line.translatedText,
+              lineWidth,
+              pixelHeight,
+              imageWidth > 0 ? metrics.freeWidth / imageWidth * boxWidth : lineWidth,
+              imageHeight > 0 ? metrics.fontHeight / imageHeight * boxHeight : pixelHeight,
+            );
+
             return (
               <span
                 key={`${line.text}-${index}`}
@@ -572,23 +652,24 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
                 aria-label={`Traducción: ${line.translatedText}`}
                 title={line.text}
                 style={{
-                  left: `${lineLeft}px`,
-                  top: `${lineTop}px`,
-                  width: `${lineWidth}px`,
-                  height: "auto",
-                  minHeight: `${pixelHeight}px`,
+                  left: `${lineLeft - 1}px`,
+                  top: `${lineTop - 1}px`,
+                  width: `${fit.width + 2}px`,
+                  minHeight: `${fit.height + 2}px`,
                   boxSizing: "border-box",
                   display: "block",
-                  fontSize: `${fontSize}px`,
-                  padding: "2px 6px",
-                  whiteSpace: "normal",
-                  lineHeight: 1.1,
-                  overflowWrap: "anywhere",
+                  fontSize: `${fit.fontSize}px`,
+                  fontWeight: 600,
+                  padding: "0 4px",
+                  borderRadius: "2px",
+                  overflow: "visible",
+                  whiteSpace: "pre",
+                  lineHeight: `${fit.lineStep}px`,
                   backgroundColor: patchColors.backgroundColor,
                   color: patchColors.color,
                 }}
               >
-                {line.translatedText}
+                {fit.lines.join("\n")}
               </span>
             );
           })}

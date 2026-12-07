@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+﻿import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { Circle, Camera, Crop, Download, Heart, Languages, Mic, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
+import { Circle, Camera, Crop, Download, Heart, Languages, Mic, Minus, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -249,6 +249,18 @@ export function Recorder() {
     }
   };
 
+    // Cierra el panel de ajustes al pulsar en cualquier otro lugar de la ventana.
+  useEffect(() => {
+    if (!audioSettingsOpen) return;
+    const closeOnOutsidePress = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest("[data-audio-settings]")) return;
+      setAudioSettingsOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePress, true);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePress, true);
+  }, [audioSettingsOpen]);
+
   const finishOfflineSetup = (mode?: DesktopTranslationMode) => {
     localStorage.setItem("seelens_offline_wizard_done", "true");
     setOfflineSetupRequired(false);
@@ -466,10 +478,16 @@ export function Recorder() {
     const scaleX = vw / window.screen.width;
     const scaleY = vh / window.screen.height;
 
-    const winX = Math.max(0, Math.round(window.screenX * scaleX));
-    const winY = Math.max(0, Math.round((window.screenY + 46) * scaleY));
-    const cropW = Math.min(vw - winX, Math.round(window.innerWidth * scaleX));
-    const cropH = Math.min(vh - winY, Math.round(Math.max(80, window.innerHeight - 46) * scaleY));
+    // Se recorta exactamente la zona que muestra el visor en vivo, para que la imagen congelada no se desplace.
+    const liveArea = document.querySelector(".desktop-live-canvas")?.getBoundingClientRect();
+    const areaLeft = liveArea?.left ?? 6;
+    const areaTop = liveArea?.top ?? 48;
+    const areaWidth = liveArea?.width ?? window.innerWidth - 12;
+    const areaHeight = liveArea?.height ?? Math.max(80, window.innerHeight - 54);
+    const winX = Math.max(0, Math.round((window.screenX + areaLeft) * scaleX));
+    const winY = Math.max(0, Math.round((window.screenY + areaTop) * scaleY));
+    const cropW = Math.min(vw - winX, Math.round(areaWidth * scaleX));
+    const cropH = Math.min(vh - winY, Math.round(areaHeight * scaleY));
 
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, cropW);
@@ -809,6 +827,7 @@ export function Recorder() {
               <button
                 type="button"
                 className="desktop-audio-settings-toggle"
+                data-audio-settings=""
                 aria-label="Configuración de audio"
                 aria-expanded={audioSettingsOpen}
                 title="Configuración de audio"
@@ -818,17 +837,7 @@ export function Recorder() {
               >
                 <Settings2 className="size-4" />
               </button>
-              {phase !== "done" && (
-                <div className="desktop-record-translation-toggle electron-interactive">
-                  <span>Grabar con traducción</span>
-                  <Switch
-                    aria-label="Grabar con traducción"
-                    checked={recordWithTranslation}
-                    onCheckedChange={setRecordWithTranslation}
-                    style={noDragRegionStyle}
-                  />
-                </div>
-              )}
+              
               <Button size="icon" variant="ghost" onClick={handleRequestClose} aria-label="Cerrar ventana" title="Cerrar" style={noDragRegionStyle}>
                 <X className="size-4" />
               </Button>
@@ -837,7 +846,7 @@ export function Recorder() {
         </header>
         {audioSettingsOpen && (
           <div className="absolute inset-x-0 top-12 z-[100] flex justify-end bg-transparent px-2 pt-1.5 pointer-events-none">
-            <div className="electron-interactive w-72 rounded-xl border border-white/15 bg-zinc-900/95 p-3 text-white shadow-xl pointer-events-auto">
+            <div data-audio-settings="" className="electron-interactive w-72 rounded-xl border border-white/15 bg-zinc-900/95 p-3 text-white shadow-xl pointer-events-auto">
               <button
                 type="button"
                 className="desktop-audio-settings-option"
@@ -866,6 +875,20 @@ export function Recorder() {
                 <span>Micrófono</span>
                 <span className="desktop-audio-settings-value">{mic ? "Activado" : "Desactivado"}</span>
               </button>
+              {phase !== "done" && (
+                <button
+                  type="button"
+                  className="desktop-audio-settings-option"
+                  aria-pressed={recordWithTranslation}
+                  style={noDragRegionStyle}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => setRecordWithTranslation((enabled) => !enabled)}
+                >
+                  <Languages className="size-4" />
+                  <span>Grabar con traducción</span>
+                  <span className="desktop-audio-settings-value">{recordWithTranslation ? "Activado" : "Desactivado"}</span>
+                </button>
+              )}
               <div className="desktop-audio-settings-heading">
                 <span>Calidad</span>
               </div>
@@ -901,7 +924,10 @@ export function Recorder() {
                 value={translationMode}
                 style={noDragRegionStyle}
                 onPointerDown={(event) => event.stopPropagation()}
-                onChange={(event) => setTranslationMode(event.target.value as DesktopTranslationMode)}
+                onChange={(event) => {
+                  setTranslationMode(event.target.value as DesktopTranslationMode);
+                  setAudioSettingsOpen(false);
+                }}
               >
                 <option value="auto">Automático</option>
                 <option value="online">Online</option>
@@ -913,6 +939,7 @@ export function Recorder() {
                 style={noDragRegionStyle}
                 onPointerDown={(event) => event.stopPropagation()}
                 onClick={() => {
+                  setAudioSettingsOpen(false);
                   setOfflineManagerOpen(true);
                   setOfflineDownloadProgress(null);
                   void refreshOfflinePacks().catch((error: unknown) => {
