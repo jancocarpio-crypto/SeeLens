@@ -156,7 +156,44 @@ function samplePatchColors(
     color: luminance > 145 ? "#111111" : "#FFFFFF",
   };
 }
+function isBlockLine(line: DesktopTranslatedLine): boolean {
+  return (line as DesktopTranslatedLine & { block?: boolean }).block === true;
+}
 
+// Globo de manga: la traducción ocupa un recuadro centrado sobre el texto original,
+// más ancho que él (el español es más largo), y se cubre todo el texto original.
+function fitBlockLabel(
+  text: string,
+  rect: { x: number; y: number; width: number; height: number },
+  bounds: { width: number; height: number },
+) {
+  const padding = 6;
+  const areaWidth = Math.min(bounds.width, Math.max(rect.width * 1.4, 110));
+  const areaHeight = Math.max(rect.height, 48);
+  let size = 22;
+  let lines = wrapText(text, size, areaWidth - padding * 2);
+  while (size > 10 && lines.length * Math.round(size * 1.2) + padding * 2 > areaHeight) {
+    size -= 1;
+    lines = wrapText(text, size, areaWidth - padding * 2);
+  }
+  const lineStep = Math.round(size * 1.2);
+  const textWidth = Math.min(areaWidth, Math.ceil(Math.max(...lines.map((line) => measureTextWidth(line, size)))) + padding * 2);
+  const textHeight = lines.length * lineStep + padding * 2;
+  const textX = Math.max(0, Math.min(bounds.width - textWidth, rect.x + rect.width / 2 - textWidth / 2));
+  const textY = Math.max(0, Math.min(bounds.height - textHeight, rect.y + rect.height / 2 - textHeight / 2));
+  const coverLeft = Math.min(rect.x - 3, textX);
+  const coverTop = Math.min(rect.y - 3, textY);
+  const coverRight = Math.max(rect.x + rect.width + 3, textX + textWidth);
+  const coverBottom = Math.max(rect.y + rect.height + 3, textY + textHeight);
+  return {
+    fontSize: size,
+    lineStep,
+    padding,
+    lines,
+    text: { x: textX, y: textY, width: textWidth, height: textHeight },
+    cover: { x: coverLeft, y: coverTop, width: coverRight - coverLeft, height: coverBottom - coverTop },
+  };
+}
 function drawRecordingTranslations(
   context: CanvasRenderingContext2D,
   canvas: HTMLCanvasElement,
@@ -171,6 +208,22 @@ function drawRecordingTranslations(
     const width = line.rect.width / imageSize.width * canvas.width;
     const height = line.rect.height / imageSize.height * canvas.height;
     if (width <= 0 || height <= 0) continue;
+
+    if (isBlockLine(line)) {
+      const block = fitBlockLabel(line.translatedText, { x, y, width, height }, { width: canvas.width, height: canvas.height });
+      const blockColors = samplePatchColors(cleanCanvas, line.rect, imageSize);
+      context.fillStyle = blockColors.backgroundColor;
+      context.fillRect(block.cover.x, block.cover.y, block.cover.width, block.cover.height);
+      context.fillStyle = blockColors.color;
+      context.font = `600 ${block.fontSize}px "Segoe UI", sans-serif`;
+      context.textBaseline = "middle";
+      context.textAlign = "center";
+      block.lines.forEach((text, index) => {
+        context.fillText(text, block.text.x + block.text.width / 2, block.text.y + block.padding + block.lineStep * (index + 0.5));
+      });
+      context.textAlign = "left";
+      continue;
+    }
 
     const metrics = rowMetrics(lines, line, imageSize.width);
     const fit = fitTranslationLabel(
@@ -635,6 +688,51 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
             const lineLeft = imageWidth > 0 ? line.rect.x / imageWidth * boxWidth : 0;
             const lineTop = imageHeight > 0 ? line.rect.y / imageHeight * boxHeight : 0;
             const patchColors = samplePatchColors(canvasRef.current, line.rect, translation.imageSize);
+                        if (isBlockLine(line)) {
+              const block = fitBlockLabel(
+                line.translatedText,
+                { x: lineLeft, y: lineTop, width: lineWidth, height: pixelHeight },
+                { width: boxWidth, height: boxHeight },
+              );
+              return (
+                <span
+                  key={`${Math.round(lineLeft)}-${Math.round(lineTop)}-${index}`}
+                  className="desktop-translation-line"
+                  role="listitem"
+                  aria-label={`Traducción: ${line.translatedText}`}
+                  title={line.text}
+                  style={{
+                    position: "absolute",
+                    left: `${block.cover.x}px`,
+                    top: `${block.cover.y}px`,
+                    width: `${block.cover.width}px`,
+                    height: `${block.cover.height}px`,
+                    padding: 0,
+                    borderRadius: "4px",
+                    overflow: "visible",
+                    backgroundColor: patchColors.backgroundColor,
+                    color: patchColors.color,
+                  }}
+                >
+                  <span
+                    style={{
+                      position: "absolute",
+                      left: `${block.text.x - block.cover.x}px`,
+                      top: `${block.text.y - block.cover.y + block.padding}px`,
+                      width: `${block.text.width}px`,
+                      textAlign: "center",
+                      whiteSpace: "pre",
+                      fontSize: `${block.fontSize}px`,
+                      fontWeight: 600,
+                      lineHeight: `${block.lineStep}px`,
+                    }}
+                  >
+                    {block.lines.join("\n")}
+                  </span>
+                </span>
+              );
+            }
+
             const metrics = rowMetrics(translation.translatedLines, line, imageWidth);
             const fit = fitTranslationLabel(
               line.translatedText,

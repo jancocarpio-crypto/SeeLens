@@ -347,9 +347,21 @@ export function useScreenTranslation(
   }, [videoRef, cropRef, liveCanvasRef, remoteFallbackAllowed, translationMode, appendDiagnostic, updateDiagnostic]);
   runRef.current = run;
 
-    useEffect(() => {
+  // Al activar o cambiar el modo manga se vuelve a escanear aunque la pantalla no cambie.
+  useEffect(() => {
+    const rescan = () => {
+      lastSignatureRef.current = "";
+      translationCacheRef.current.clear();
+      sourceLanguageCacheRef.current.clear();
+      targetLanguageCacheRef.current.clear();
+      if (sessionRef.current?.active) void runRef.current();
+    };
+    window.addEventListener("seelens:manga-changed", rescan);
+    return () => window.removeEventListener("seelens:manga-changed", rescan);
+  }, []);
+
+  useEffect(() => {
     lastSignatureRef.current = "";
-    translationCacheRef.current.clear();
     sourceLanguageCacheRef.current.clear();
     targetLanguageCacheRef.current.clear();
     if (sessionRef.current?.active) void runRef.current();

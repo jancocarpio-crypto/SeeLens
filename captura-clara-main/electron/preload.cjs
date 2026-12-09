@@ -28,6 +28,11 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     return () => ipcRenderer.removeListener("desktop:offline-download-progress", listener);
   },
   minimize: () => ipcRenderer.send("desktop:minimize"),
+  azureStatus: () => ipcRenderer.invoke("desktop:azure-status"),
+  azureSave: (key, region) => ipcRenderer.invoke("desktop:azure-save", key, region),
+  azureClear: () => ipcRenderer.invoke("desktop:azure-clear"),
+  azureSignup: () => ipcRenderer.send("desktop:azure-signup"),
+  setMangaLanguage: (language) => ipcRenderer.send("desktop:set-manga-language", language),
   close: () => ipcRenderer.send("desktop:close"),
   setTranslationEnabled: (enabled) => ipcRenderer.send("desktop:set-translation-enabled", enabled),
   setTranslationPanelBounds: (bounds) => ipcRenderer.send("desktop:set-translation-panel-bounds", bounds),

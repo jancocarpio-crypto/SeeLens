@@ -4,12 +4,13 @@ const os = require("node:os");
 const { randomUUID } = require("node:crypto");
 const { once } = require("node:events");
 const { execFile } = require("node:child_process");
-const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, screen, session } = require("electron");
+const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, safeStorage, screen, session, shell } = require("electron");
 
 let mainWindow;
 let translationEnabled = true;
 let translationPanelBounds;
 let translationMode = "auto";
+let mangaLanguage = null;
 let googleTranslateCooldownUntil = 0;
 let offlineCacheDir;
 const googleTranslateCooldownMs = 2 * 60 * 1000;
@@ -42,7 +43,7 @@ function isMainWindowSender(event) {
 async function requestGoogleTranslation(text) {
   const url = new URL("https://translate.googleapis.com/translate_a/single");
   url.searchParams.set("client", "gtx");
-  url.searchParams.set("sl", "auto");
+  url.searchParams.set("sl", mangaLanguage === "zh" ? "zh-CN" : mangaLanguage ?? "auto");
   url.searchParams.set("tl", "es");
   url.searchParams.set("dt", "t");
   url.searchParams.set("q", text);
@@ -448,7 +449,503 @@ function discardRecordingSaves(sender) {
     save.stream.destroy();
   }
 }
+// Quita símbolos sueltos que el OCR añade al principio o al final del texto del globo.
+function cleanMangaText(text, language) {
+  if (language === "ja" || language === "zh") {
+    return text
+      .replace(/^[^\u3040-\u30FF\u3400-\u9FFF「『（]+/u, "")
+      .replace(/[^\u3040-\u30FF\u3400-\u9FFF！？!?。、」』）…ー]+$/u, "")
+      .trim();
+  }
+  return text.trim();
+}
+// Modo manga: junta las líneas del OCR que pertenecen al mismo globo de diálogo.
+// Columnas verticales (japonés/chino): se leen de derecha a izquierda y de arriba abajo.
+function groupMangaLines(lines, language) {
+  const scripts = {
+    ja: /[\u3040-\u30FF\u3400-\u9FFF]/,
+    zh: /[\u3400-\u9FFF]/,
+    ko: /[\uAC00-\uD7AF]/,
+    en: /[A-Za-z]/,
+  };
+  const joiner = language === "ja" || language === "zh" ? "" : " ";
+  const items = (Array.isArray(lines) ? lines : [])
+    .filter((line) => line && line.rect && typeof line.text === "string" && scripts[language].test(line.text))
+    .map((line) => ({ text: line.text.trim(), rect: { ...line.rect } }));
+  const isTall = (rect) => rect.height >= rect.width * 1.5;
+  const isWide = (rect) => rect.width >= rect.height * 1.5;
+  const overlap = (startA, endA, startB, endB) => Math.max(0, Math.min(endA, endB) - Math.max(startA, startB));
+  const gap = (startA, endA, startB, endB) => Math.max(0, Math.max(startA, startB) - Math.min(endA, endB));
+    const near = (first, second) => {
+    const a = first.rect;
+    const b = second.rect;
+    const gapX = gap(a.x, a.x + a.width, b.x, b.x + b.width);
+    const gapY = gap(a.y, a.y + a.height, b.y, b.y + b.height);
+    const overlapX = overlap(a.x, a.x + a.width, b.x, b.x + b.width);
+    const overlapY = overlap(a.y, a.y + a.height, b.y, b.y + b.height);
+    if (isTall(a) && isTall(b)) {
+      const width = Math.min(a.width, b.width);
+      return (gapX <= 0.9 * width && overlapY >= 0.25 * Math.min(a.height, b.height))
+        || (gapY <= 1.2 * width && overlapX >= 0.5 * width);
+    }
+    if (isWide(a) && isWide(b)) {
+      const height = Math.min(a.height, b.height);
+      return (gapY <= 0.9 * height && overlapX >= 0.25 * Math.min(a.width, b.width))
+        || (gapX <= 1.2 * height && overlapY >= 0.5 * height);
+    }
+    // Un carácter suelto (cuadrado) junto a una columna o a una línea.
+    const size = Math.min(a.width, a.height, b.width, b.height);
+    return (gapX <= 0.9 * size && overlapY >= 0.25 * size) || (gapY <= 0.9 * size && overlapX >= 0.25 * size);
+  };
+  const parent = items.map((_, index) => index);
+  const find = (index) => {
+    while (parent[index] !== index) {
+      parent[index] = parent[parent[index]];
+      index = parent[index];
+    }
+    return index;
+  };
+  for (let first = 0; first < items.length; first += 1) {
+    for (let second = first + 1; second < items.length; second += 1) {
+      if (near(items[first], items[second])) parent[find(second)] = find(first);
+    }
+  }
+  const groups = new Map();
+  items.forEach((item, index) => {
+    const root = find(index);
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(item);
+  });
+  return [...groups.values()].map((members) => {
+    const vertical = members.filter((member) => isTall(member.rect)).length * 2 >= members.length;
+    let ordered;
+    if (vertical) {
+      const byColumn = [...members].sort((a, b) => (b.rect.x + b.rect.width / 2) - (a.rect.x + a.rect.width / 2));
+      const columns = [];
+      for (const member of byColumn) {
+        const center = member.rect.x + member.rect.width / 2;
+        const column = columns.find((candidate) => Math.abs(candidate.center - center) <= 0.6 * Math.min(candidate.width, member.rect.width));
+        if (column) column.items.push(member);
+        else columns.push({ center, width: member.rect.width, items: [member] });
+      }
+      ordered = columns.flatMap((column) => column.items.sort((a, b) => a.rect.y - b.rect.y));
+    } else {
+      ordered = [...members].sort((a, b) => (a.rect.y - b.rect.y) || (a.rect.x - b.rect.x));
+    }
+    const left = Math.min(...ordered.map((member) => member.rect.x));
+    const top = Math.min(...ordered.map((member) => member.rect.y));
+    const right = Math.max(...ordered.map((member) => member.rect.x + member.rect.width));
+    const bottom = Math.max(...ordered.map((member) => member.rect.y + member.rect.height));
+       return {
+      text: cleanMangaText(ordered.map((member) => member.text).join(joiner), language),
+      rect: { x: left, y: top, width: right - left, height: bottom - top },
+      block: true,
+    };
+  }).filter((block) => block.text.length >= 2);
+}
+// ===== Cadena de motores de traducción: Azure (si hay clave) → Google → Lingva → MyMemory → modelo offline =====
+const AZURE_SIGNUP_URL = "https://portal.azure.com/#create/Microsoft.CognitiveServicesTextTranslation";
+// Instancias públicas de Lingva (las mantienen voluntarios; puede que alguna ya no funcione). Puedes editar esta lista.
+const LINGVA_INSTANCES = [
+  "https://lingva.ml",
+  "https://lingva.thedaviddelta.com",
+  "https://lingva.lunar.icu",
+  "https://translate.plausibility.cloud",
+];
+const chainCooldownUntil = { azure: 0, google: 0, lingva: 0, mymemory: 0 };
+const lingvaInstanceCooldownUntil = new Map();
+const chainCacheLimit = 5000;
+let azureSettings = null;
+let chainCache;
+let chainCacheTimer;
 
+function engineLanguageCode(engine, language) {
+  const code = String(language ?? "").toLowerCase().split("-")[0];
+  if (!code || code === "und" || code === "auto") return null;
+  if (engine === "azure") return code === "zh" ? "zh-Hans" : code;
+  if (engine === "mymemory") return code === "zh" ? "zh-CN" : code;
+  return code;
+}
+
+function engineLabel(engine) {
+  return { azure: "Azure", google: "Google", lingva: "Lingva", mymemory: "MyMemory", offline: "Modelo offline" }[engine] ?? engine;
+}
+
+function shortEngineError(engine, error) {
+  if (engine === "azure" && (error?.status === 401 || error?.status === 403)) return "clave no válida o cuota agotada";
+  if (error?.quota) return "cuota agotada";
+  if (error?.status) return `HTTP ${error.status}`;
+  if (error?.timeout) return "tiempo de espera agotado";
+  return String(error?.message ?? "error").slice(0, 80);
+}
+
+function cooldownFor(engine, error) {
+  if (engine === "azure" && (error?.status === 401 || error?.status === 403)) return 30 * 60 * 1000;
+  if (error?.quota) return 3 * 60 * 60 * 1000;
+  if (error?.status === 429) return 2 * 60 * 1000;
+  return 60 * 1000;
+}
+
+async function chainFetch(url, options = {}, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await net.fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      const timeoutError = new Error("La solicitud superó el tiempo de espera.");
+      timeoutError.timeout = true;
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function httpError(label, response) {
+  const error = new Error(`${label} respondió con HTTP ${response.status}.`);
+  error.status = response.status;
+  return error;
+}
+
+// Ejecuta una tarea por línea con un máximo de peticiones simultáneas. Las líneas que fallan quedan en null.
+async function perLine(lines, limit, worker) {
+  const results = new Array(lines.length).fill(null);
+  let next = 0;
+  let lastError = null;
+  let aborted = false;
+  await Promise.all(Array.from({ length: Math.min(limit, lines.length) }, async () => {
+    while (!aborted && next < lines.length) {
+      const index = next;
+      next += 1;
+      try {
+        results[index] = await worker(lines[index]);
+      } catch (error) {
+        lastError = error;
+        if (error?.status === 429 || error?.quota) aborted = true;
+      }
+    }
+  }));
+  if (lastError && results.every((result) => result === null)) throw lastError;
+  return results;
+}
+
+// Parte un texto en trozos de como máximo maxBytes (UTF-8), cortando por frases cuando es posible.
+function splitForLimit(text, maxBytes) {
+  const sentences = text.match(/[^。！？!?.\n]+[。！？!?.]*/g) ?? [text];
+  const chunks = [];
+  let current = "";
+  for (const sentence of sentences) {
+    if (Buffer.byteLength(current + sentence) <= maxBytes) {
+      current += sentence;
+      continue;
+    }
+    if (current) chunks.push(current);
+    current = "";
+    if (Buffer.byteLength(sentence) <= maxBytes) {
+      current = sentence;
+      continue;
+    }
+    let piece = "";
+    for (const character of sentence) {
+      if (Buffer.byteLength(piece + character) > maxBytes) {
+        chunks.push(piece);
+        piece = "";
+      }
+      piece += character;
+    }
+    current = piece;
+  }
+  if (current) chunks.push(current);
+  return chunks.length ? chunks : [text];
+}
+
+function decodeBasicEntities(text) {
+  return text.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+
+function joinerFor(language) {
+  return ["ja", "zh"].includes(String(language ?? "").toLowerCase().split("-")[0]) ? "" : " ";
+}
+
+// ---------- Ajustes de Azure (la clave se guarda cifrada con el sistema) ----------
+function azureSettingsFile() {
+  return path.join(app.getPath("userData"), "azure-translator.json");
+}
+
+function loadAzureSettings() {
+  if (azureSettings !== null) return azureSettings;
+  azureSettings = false;
+  try {
+    const stored = JSON.parse(fs.readFileSync(azureSettingsFile(), "utf8"));
+    if (stored?.key && stored?.region && safeStorage.isEncryptionAvailable()) {
+      azureSettings = {
+        key: safeStorage.decryptString(Buffer.from(stored.key, "base64")),
+        region: String(stored.region),
+      };
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("No se pudieron leer los ajustes de Azure:", error.message);
+  }
+  return azureSettings;
+}
+
+function saveAzureSettings(key, region) {
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error("El cifrado seguro del sistema no está disponible; no se guardó la clave.");
+  }
+  const encrypted = safeStorage.encryptString(key).toString("base64");
+  fs.writeFileSync(azureSettingsFile(), JSON.stringify({ key: encrypted, region }), { encoding: "utf8", mode: 0o600 });
+  azureSettings = { key, region };
+  chainCooldownUntil.azure = 0;
+}
+
+function clearAzureSettings() {
+  try {
+    fs.unlinkSync(azureSettingsFile());
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("No se pudo borrar la clave de Azure:", error.message);
+  }
+  azureSettings = false;
+}
+
+// ---------- Motores ----------
+async function requestAzure(texts, from, settings) {
+  const url = new URL("https://api.cognitive.microsofttranslator.com/translate");
+  url.searchParams.set("api-version", "3.0");
+  url.searchParams.set("to", "es");
+  if (from) url.searchParams.set("from", from);
+  const headers = {
+    "Content-Type": "application/json; charset=UTF-8",
+    "Ocp-Apim-Subscription-Key": settings.key,
+  };
+  if (settings.region && settings.region.toLowerCase() !== "global") headers["Ocp-Apim-Subscription-Region"] = settings.region;
+  const response = await chainFetch(url.href, { method: "POST", headers, body: JSON.stringify(texts.map((Text) => ({ Text }))) }, 8000);
+  if (!response.ok) throw httpError("Azure Translator", response);
+  const payload = await response.json();
+  if (!Array.isArray(payload) || payload.length !== texts.length) {
+    throw new Error("Azure Translator devolvió una respuesta no válida.");
+  }
+  return payload.map((item) => {
+    const translated = item?.translations?.[0]?.text;
+    if (typeof translated !== "string" || !translated.trim()) throw new Error("Azure Translator no devolvió una traducción.");
+    return {
+      translatedText: translated.trim(),
+      sourceLanguage: String(item.detectedLanguage?.language ?? from ?? "und").toLowerCase().split("-")[0],
+      targetLanguage: "es",
+    };
+  });
+}
+
+async function azureEngine(lines, explicitSource) {
+  const settings = loadAzureSettings();
+  if (!settings) throw new Error("Azure no está configurado.");
+  const from = engineLanguageCode("azure", explicitSource);
+  const results = [];
+  let start = 0;
+  while (start < lines.length) {
+    let end = start;
+    let size = 0;
+    while (end < lines.length && end - start < 100 && size + lines[end].length <= 20000) {
+      size += lines[end].length;
+      end += 1;
+    }
+    if (end === start) end = start + 1;
+    results.push(...await requestAzure(lines.slice(start, end), from, settings));
+    start = end;
+  }
+  return results;
+}
+
+async function googleEngine(lines) {
+  if (lines.length === 1) return [await requestGoogleTranslation(lines[0])];
+  try {
+    const joined = await requestGoogleTranslation(lines.join("\n"));
+    const parts = joined.translatedText.split(/\r?\n/).map((part) => part.trim());
+    if (parts.length === lines.length && parts.every(Boolean)) {
+      return parts.map((translatedText) => ({ translatedText, sourceLanguage: joined.sourceLanguage, targetLanguage: "es" }));
+    }
+  } catch (error) {
+    if (error?.status === 429 || error?.offlineFallback) throw error;
+  }
+  return perLine(lines, 2, (line) => requestGoogleTranslation(line));
+}
+
+async function lingvaPiece(piece, source) {
+  const now = Date.now();
+  const available = LINGVA_INSTANCES.filter((base) => (lingvaInstanceCooldownUntil.get(base) ?? 0) <= now);
+  let lastError = new Error("No hay instancias de Lingva disponibles.");
+  for (const base of (available.length ? available : LINGVA_INSTANCES)) {
+    try {
+      const response = await chainFetch(`${base}/api/v1/${source}/es/${encodeURIComponent(piece)}`, {}, 4000);
+      if (!response.ok) throw httpError("Lingva", response);
+      const payload = await response.json();
+      if (typeof payload?.translation !== "string" || !payload.translation.trim()) {
+        throw new Error("Lingva no devolvió una traducción.");
+      }
+      return payload.translation.trim();
+    } catch (error) {
+      lastError = error;
+      lingvaInstanceCooldownUntil.set(base, Date.now() + 5 * 60 * 1000);
+    }
+  }
+  throw lastError;
+}
+
+async function lingvaTranslate(text, explicitSource) {
+  const source = engineLanguageCode("lingva", explicitSource) ?? "auto";
+  const translatedParts = [];
+  for (const piece of splitForLimit(text, 300)) translatedParts.push(await lingvaPiece(piece, source));
+  return { translatedText: translatedParts.join(joinerFor(source)).trim(), sourceLanguage: source === "auto" ? "und" : source, targetLanguage: "es" };
+}
+
+async function myMemoryTranslate(text, explicitSource) {
+  const source = engineLanguageCode("mymemory", explicitSource);
+  if (!source) throw new Error("MyMemory necesita conocer el idioma de origen.");
+  const translatedParts = [];
+  for (const piece of splitForLimit(text, 450)) {
+    const url = new URL("https://api.mymemory.translated.net/get");
+    url.searchParams.set("q", piece);
+    url.searchParams.set("langpair", `${source}|es`);
+    const response = await chainFetch(url.href, {}, 5000);
+    if (!response.ok) throw httpError("MyMemory", response);
+    const payload = await response.json();
+    const translated = payload?.responseData?.translatedText;
+    const status = String(payload?.responseStatus ?? "200");
+    if (status !== "200" || typeof translated !== "string" || /MYMEMORY WARNING/i.test(translated)) {
+      const error = new Error("MyMemory no pudo traducir (cuota diaria agotada o idioma no válido).");
+      error.quota = status === "429" || /MYMEMORY WARNING|QUOTA/i.test(`${translated} ${payload?.responseDetails ?? ""}`);
+      throw error;
+    }
+    translatedParts.push(decodeBasicEntities(translated.trim()));
+  }
+  return { translatedText: translatedParts.join(joinerFor(source)).trim(), sourceLanguage: source.split("-")[0], targetLanguage: "es" };
+}
+
+async function offlineEngine(lines, offlineSource) {
+  const results = [];
+  for (const line of lines) results.push(await translateOffline(line, offlineSource));
+  return results;
+}
+
+async function runChainEngine(engine, texts, explicitSource, offlineSource) {
+  if (engine === "azure") return azureEngine(texts, explicitSource);
+  if (engine === "google") return googleEngine(texts);
+  if (engine === "lingva") return perLine(texts, 3, (text) => lingvaTranslate(text, explicitSource));
+  if (engine === "mymemory") return perLine(texts, 2, (text) => myMemoryTranslate(text, explicitSource));
+  return offlineEngine(texts, offlineSource);
+}
+
+function chainOrder(mode) {
+  if (mode === "offline") return ["offline"];
+  const order = [];
+  if (loadAzureSettings()) order.push("azure");
+  order.push("google", "lingva", "mymemory");
+  if (mode === "auto") order.push("offline");
+  return order;
+}
+
+// ---------- Caché en disco (solo traducciones de motores en línea fiables) ----------
+function chainCacheFile() {
+  return path.join(app.getPath("userData"), "translation-chain-cache.json");
+}
+
+function loadChainCache() {
+  if (chainCache) return chainCache;
+  chainCache = new Map();
+  try {
+    const entries = JSON.parse(fs.readFileSync(chainCacheFile(), "utf8"));
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1]?.translatedText === "string") {
+          chainCache.set(entry[0], entry[1]);
+        }
+      }
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("No se pudo leer la caché de traducciones:", error.message);
+  }
+  return chainCache;
+}
+
+// Por privacidad no se guardan líneas largas, con correos o con números largos.
+function isChainCacheable(text) {
+  return text.length <= 120 && !/@/.test(text) && !/\d{5,}/.test(text);
+}
+
+function saveChainCacheSoon() {
+  clearTimeout(chainCacheTimer);
+  chainCacheTimer = setTimeout(() => {
+    const entries = [...loadChainCache()];
+    fs.promises.writeFile(chainCacheFile(), JSON.stringify(entries), "utf8")
+      .catch((error) => console.warn("No se pudo guardar la caché de traducciones:", error.message));
+  }, 2000);
+}
+
+// explicitSource: idioma elegido en modo manga (o null). offlineSource: idioma estimado para el modelo offline.
+async function translateWithChain(lines, explicitSource, offlineSource, mode) {
+  const cache = loadChainCache();
+  const results = lines.map((line) => cache.get(line) ?? null);
+  let pending = results.flatMap((result, index) => (result ? [] : [index]));
+  if (pending.length === 0) return results;
+
+  const order = chainOrder(mode);
+  const now = Date.now();
+  let candidates = order.filter((engine) => engine === "offline" || (chainCooldownUntil[engine] ?? 0) <= now);
+  if (candidates.length === 0) candidates = order;
+
+  const failures = [];
+  for (const engine of candidates) {
+    if (pending.length === 0) break;
+    if (engine === "mymemory" && !engineLanguageCode("mymemory", explicitSource)) continue;
+    const texts = pending.map((index) => lines[index]);
+    try {
+      const output = await runChainEngine(engine, texts, explicitSource, offlineSource);
+      let stored = false;
+      output.forEach((result, position) => {
+        if (!result) return;
+        const index = pending[position];
+        const line = lines[index];
+        const unchanged = result.translatedText.trim().toLowerCase() === line.trim().toLowerCase();
+        const finalResult = {
+          ...result,
+          sourceLanguage: unchanged && (engine === "lingva" || engine === "mymemory") ? "es" : result.sourceLanguage,
+          engine,
+        };
+        results[index] = finalResult;
+        if (engine !== "offline" && engine !== "mymemory" && isChainCacheable(line)) {
+          cache.delete(line);
+          cache.set(line, finalResult);
+          stored = true;
+        }
+      });
+      if (stored) {
+        while (cache.size > chainCacheLimit) cache.delete(cache.keys().next().value);
+        saveChainCacheSoon();
+      }
+      pending = pending.filter((index) => !results[index]);
+    } catch (error) {
+      failures.push(`${engineLabel(engine)}: ${shortEngineError(engine, error)}`);
+      if (engine !== "offline") chainCooldownUntil[engine] = Date.now() + cooldownFor(engine, error);
+    }
+  }
+  if (pending.length > 0) throw new Error(`No se pudo traducir. ${failures.join(" · ")}`);
+  return results;
+}
+
+async function testAzureSettings(key, region) {
+  try {
+    await requestAzure(["Hello"], "en", { key, region });
+    return { ok: true, message: "Clave válida. Azure quedó activado." };
+  } catch (error) {
+    if (error?.status === 401 || error?.status === 403) {
+      return { ok: false, message: "Azure rechazó la clave o la región. Revisa que sean las del recurso Translator." };
+    }
+    if (error?.status === 429) return { ok: false, message: "Azure pidió esperar un momento. Inténtalo de nuevo en un minuto." };
+    return { ok: false, message: "No se pudo conectar con Azure. Revisa tu conexión y la región." };
+  }
+}
 function registerCaptureHandlers() {
   ipcMain.handle("desktop:start-live-capture", (event) => {
     if (!isMainWindowSender(event)) throw new Error("Solicitud de captura no autorizada.");
@@ -480,6 +977,7 @@ function registerCaptureHandlers() {
     const encodedScaledPath = Buffer.from(scaledImagePath, "utf8").toString("base64");
     const script = `
 $ErrorActionPreference = 'Stop'
+$ocrOverride = '${mangaLanguage ?? ""}'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 Add-Type -AssemblyName System.Drawing
@@ -554,7 +1052,14 @@ $engines += @(
   }
 )
 if ($engines.Count -eq 0) { throw 'Windows.Media.Ocr no tiene idiomas OCR instalados para el perfil actual.' }
-function Test-RectOverlap($first, $second) {
+if ($ocrOverride) {
+  $overrideLanguage = $availableLanguages | Where-Object { $_.LanguageTag -match ('^' + $ocrOverride + '(-|$)') } | Select-Object -First 1
+  if (-not $overrideLanguage) { throw ("El idioma de OCR '" + $ocrOverride + "' no está instalado en Windows. Agrégalo en Configuración > Hora e idioma > Idioma y región, con la función de reconocimiento óptico de caracteres.") }
+  $overrideEngine = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]::TryCreateFromLanguage([Windows.Globalization.Language]::new($overrideLanguage.LanguageTag))
+  if (-not $overrideEngine) { throw ("No se pudo iniciar el motor OCR de '" + $ocrOverride + "'.") }
+  $engines = @([PSCustomObject]@{ LanguageTag = $overrideLanguage.LanguageTag; Engine = $overrideEngine })
+}
+  function Test-RectOverlap($first, $second) {
   $left = [Math]::Max([double]$first.x, [double]$second.x)
   $top = [Math]::Max([double]$first.y, [double]$second.y)
   $right = [Math]::Min(([double]$first.x + [double]$first.width), ([double]$second.x + [double]$second.width))
@@ -578,12 +1083,13 @@ function Get-LineScore($text) {
 function New-WordsSegment($segmentWords) {
   $items = @($segmentWords)
   if ($items.Count -eq 0) { return $null }
+  $spaceless = [regex]::IsMatch((($items | ForEach-Object { $_.Text }) -join ''), '[\\u3040-\\u30FF\\u3400-\\u9FFF\\u0E00-\\u0E7F]')
   $segLeft = ($items | ForEach-Object { $_.BoundingRect.X } | Measure-Object -Minimum).Minimum
   $segTop = ($items | ForEach-Object { $_.BoundingRect.Y } | Measure-Object -Minimum).Minimum
   $segRight = ($items | ForEach-Object { $_.BoundingRect.X + $_.BoundingRect.Width } | Measure-Object -Maximum).Maximum
   $segBottom = ($items | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height } | Measure-Object -Maximum).Maximum
   return [PSCustomObject]@{
-    text = (($items | ForEach-Object { $_.Text }) -join ' ')
+        text = (($items | ForEach-Object { $_.Text }) -join $(if ($spaceless) { '' } else { ' ' }))
     rect = [PSCustomObject]@{
       x = [double]$segLeft
       y = [double]$segTop
@@ -694,6 +1200,7 @@ $output = [PSCustomObject]@{
               ) {
                 throw new Error("Windows.Media.Ocr devolvió datos de imagen no válidos.");
               }
+              if (mangaLanguage) result.lines = groupMangaLines(result.lines, mangaLanguage);
               resolve(result);
             } catch (parseError) {
               reject(new Error(`No se pudo interpretar la respuesta de Windows.Media.Ocr: ${parseError.message}`));
@@ -739,8 +1246,9 @@ $output = [PSCustomObject]@{
     }
     translationPanelBounds = bounds;
   });
-  ipcMain.handle("desktop:translate-lines", async (event, inputLines, sourceLanguage, requestedMode) => {
+  ipcMain.handle("desktop:translate-lines-legacy", async (event, inputLines, sourceLanguage, requestedMode) => {
     if (!isMainWindowSender(event)) throw new Error("Solicitud de traducción no autorizada.");
+    if (mangaLanguage) sourceLanguage = mangaLanguage;
     if (!Array.isArray(inputLines) || inputLines.length < 1 || inputLines.length > 500) {
       throw new Error("La solicitud debe contener entre 1 y 500 líneas.");
     }
@@ -805,6 +1313,56 @@ $output = [PSCustomObject]@{
 
     return translatedResults;
   });
+    ipcMain.handle("desktop:translate-lines", async (event, inputLines, sourceLanguage, requestedMode) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud de traducción no autorizada.");
+    if (!Array.isArray(inputLines) || inputLines.length < 1 || inputLines.length > 500) {
+      throw new Error("La solicitud debe contener entre 1 y 500 líneas.");
+    }
+    const lines = inputLines.map((line) => {
+      if (typeof line !== "string") throw new Error("Una línea para traducir no es válida.");
+      return line.trim();
+    });
+    if (lines.some((line) => !line || line.length > 2000)) {
+      throw new Error("Cada línea debe contener entre 1 y 2000 caracteres.");
+    }
+    if (sourceLanguage !== undefined && typeof sourceLanguage !== "string") {
+      throw new Error("El idioma de origen no es válido.");
+    }
+    const mode = requestedMode ?? translationMode;
+    if (!["auto", "online", "offline"].includes(mode)) {
+      throw new Error("El modo de traducción no es válido.");
+    }
+    const explicitSource = (typeof mangaLanguage !== "undefined" && mangaLanguage) || null;
+    return translateWithChain(lines, explicitSource, explicitSource ?? sourceLanguage, mode);
+  });
+  ipcMain.handle("desktop:azure-status", (event) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    const settings = loadAzureSettings();
+    return { configured: Boolean(settings), region: settings ? settings.region : "" };
+  });
+  ipcMain.handle("desktop:azure-save", async (event, key, region) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    const cleanKey = typeof key === "string" ? key.trim() : "";
+    const cleanRegion = typeof region === "string" ? region.trim().toLowerCase() : "";
+    if (!/^[\w-]{16,200}$/.test(cleanKey)) return { ok: false, message: "La clave no parece válida. Cópiala completa desde Azure." };
+    if (!/^[a-z0-9-]{3,40}$/.test(cleanRegion)) return { ok: false, message: "La región no parece válida (por ejemplo: eastus)." };
+    const result = await testAzureSettings(cleanKey, cleanRegion);
+    if (!result.ok) return result;
+    try {
+      saveAzureSettings(cleanKey, cleanRegion);
+    } catch (error) {
+      return { ok: false, message: error.message };
+    }
+    return result;
+  });
+  ipcMain.handle("desktop:azure-clear", (event) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    clearAzureSettings();
+  });
+  ipcMain.on("desktop:azure-signup", (event) => {
+    if (!isMainWindowSender(event)) return;
+    void shell.openExternal(AZURE_SIGNUP_URL);
+  });
   ipcMain.on("desktop:set-translation-mode", (event, mode) => {
     if (!isMainWindowSender(event)) return;
     if (!["auto", "online", "offline"].includes(mode)) {
@@ -812,6 +1370,10 @@ $output = [PSCustomObject]@{
       return;
     }
     translationMode = mode;
+  });
+  ipcMain.on("desktop:set-manga-language", (event, language) => {
+    if (!isMainWindowSender(event)) return;
+    mangaLanguage = ["ja", "en", "ko", "zh"].includes(language) ? language : null;
   });
   ipcMain.on("desktop:set-window-shape", (event, rects) => {
     if (!isMainWindowSender(event) || !mainWindow || mainWindow.isDestroyed()) return;

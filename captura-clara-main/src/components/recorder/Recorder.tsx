@@ -1,6 +1,6 @@
 ﻿import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { Circle, Camera, Crop, Download, Heart, Languages, Mic, Minus, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
+import { Circle, Camera, Crop, Download, Heart, Languages, BookOpen, Zap, Mic, Minus, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -82,6 +82,14 @@ export function Recorder() {
   const [area, setArea] = useState(desktopMode);
   const [desktopTranslationEnabled, setDesktopTranslationEnabled] = useState(false);
   const [recordWithTranslation, setRecordWithTranslation] = useState(desktopMode);
+  const [mangaMode, setMangaMode] = useState(false);
+  const [mangaLanguage, setMangaLanguage] = useState("ja");
+  const [azureOpen, setAzureOpen] = useState(false);
+  const [azureConfigured, setAzureConfigured] = useState(false);
+  const [azureKey, setAzureKey] = useState("");
+  const [azureRegion, setAzureRegion] = useState("");
+  const [azureMessage, setAzureMessage] = useState("");
+  const [azureBusy, setAzureBusy] = useState(false);
   const [translationMode, setTranslationMode] = useState<DesktopTranslationMode>(() => {
     const savedMode = typeof window !== "undefined" ? localStorage.getItem("seelens_translation_mode") : null;
     return savedMode === "online" || savedMode === "offline" ? savedMode : "auto";
@@ -249,7 +257,7 @@ export function Recorder() {
     }
   };
 
-    // Cierra el panel de ajustes al pulsar en cualquier otro lugar de la ventana.
+  // Cierra el panel de ajustes al pulsar en cualquier otro lugar de la ventana.
   useEffect(() => {
     if (!audioSettingsOpen) return;
     const closeOnOutsidePress = (event: PointerEvent) => {
@@ -260,6 +268,46 @@ export function Recorder() {
     document.addEventListener("pointerdown", closeOnOutsidePress, true);
     return () => document.removeEventListener("pointerdown", closeOnOutsidePress, true);
   }, [audioSettingsOpen]);
+
+  // Modo manga: avisa al proceso principal para que lea y traduzca en el idioma elegido.
+  useEffect(() => {
+    window.desktopBridge?.setMangaLanguage(mangaMode ? mangaLanguage : null);
+    window.dispatchEvent(new Event("seelens:manga-changed"));
+  }, [mangaMode, mangaLanguage]);
+
+   // Azure: cada persona usa su propia clave, que se guarda cifrada en este equipo.
+  useEffect(() => {
+    void window.desktopBridge?.azureStatus().then((status) => {
+      setAzureConfigured(status.configured);
+      if (status.region) setAzureRegion(status.region);
+    }).catch(() => undefined);
+  }, []);
+
+  const saveAzure = async () => {
+    const bridge = window.desktopBridge;
+    if (!bridge || azureBusy) return;
+    setAzureBusy(true);
+    setAzureMessage("Probando la clave…");
+    try {
+      const result = await bridge.azureSave(azureKey.trim(), azureRegion.trim());
+      setAzureMessage(result.message);
+      if (result.ok) {
+        setAzureConfigured(true);
+        setAzureKey("");
+      }
+    } catch (error) {
+      setAzureMessage(error instanceof Error ? error.message : "No se pudo guardar la clave.");
+    } finally {
+      setAzureBusy(false);
+    }
+  };
+
+  const clearAzure = async () => {
+    await window.desktopBridge?.azureClear();
+    setAzureConfigured(false);
+    setAzureKey("");
+    setAzureMessage("Clave eliminada.");
+  };
 
   const finishOfflineSetup = (mode?: DesktopTranslationMode) => {
     localStorage.setItem("seelens_offline_wizard_done", "true");
@@ -372,7 +420,7 @@ export function Recorder() {
     const r = recRef.current;
     if (r && r.state !== "inactive") r.stop();
   }, []);
-    const installStamp =
+  const installStamp =
     (window.desktopBridge as { getInstallStamp?: () => string } | undefined)?.getInstallStamp?.() || "default";
   const KOFI_HIDE_KEY = `seelens_kofi_hide_until_${installStamp}`;
 
@@ -445,7 +493,7 @@ export function Recorder() {
     setShowExitDonation(true);
   };
 
-   const handleKofiDonateClick = (e?: React.MouseEvent) => {
+  const handleKofiDonateClick = (e?: React.MouseEvent) => {
     e?.preventDefault();
     e?.stopPropagation();
     try {
@@ -507,7 +555,7 @@ export function Recorder() {
     try {
       const dataUrl = await captureAreaDataUrl();
       setFrozenSnapshot({ dataUrl });
-      
+
     } catch {
       toast.error("No se pudo congelar la pantalla");
     }
@@ -524,7 +572,7 @@ export function Recorder() {
       link.download = `SeeLens-captura-${stamp}.jpg`;
       link.href = finalUrl;
       link.click();
-      
+
     } catch {
       toast.error("No se pudo guardar la imagen JPG");
     }
@@ -582,91 +630,91 @@ export function Recorder() {
     setPreparing(true);
     const h = quality === "1080" ? 1080 : 720;
     try {
-    let capture = display;
-    if (area) {
-      const getCapture = captureRef.current;
-      if (!getCapture) throw new Error("Selection not ready");
-      capture = getCapture();
-      streamsRef.current.push(capture);
-    }
-    let micStream: MediaStream | null = null;
-    if (mic) {
-      try {
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: micId ? { deviceId: { exact: micId } } : true });
-        streamsRef.current.push(micStream);
-      } catch {
-        toast.error("No se pudo usar el micrófono; se grabará sin él.");
+      let capture = display;
+      if (area) {
+        const getCapture = captureRef.current;
+        if (!getCapture) throw new Error("Selection not ready");
+        capture = getCapture();
+        streamsRef.current.push(capture);
       }
-    }
-
-    const audioSources = [display, micStream].filter((s): s is MediaStream => !!s && s.getAudioTracks().length > 0);
-    if (systemAudio && display.getAudioTracks().length === 0) {
-      toast("Sin audio del sistema", { description: "Marca Â«Compartir audioÂ» en el diálogo del navegador para incluirlo." });
-    }
-    const tracks: MediaStreamTrack[] = [...capture.getVideoTracks()];
-    if (audioSources.length === 1) {
-      const source = audioSources[0];
-      if (source) tracks.push(...source.getAudioTracks());
-    } else if (audioSources.length > 1) {
-      const ctx = new AudioContext();
-      audioCtxRef.current = ctx;
-      const dest = ctx.createMediaStreamDestination();
-      audioSources.forEach((s) => ctx.createMediaStreamSource(s).connect(dest));
-      tracks.push(...dest.stream.getAudioTracks());
-    }
-    const combined = new MediaStream(tracks);
-
-    const mimeType = pickMime();
-    const rec = new MediaRecorder(combined, { mimeType, videoBitsPerSecond: h === 1080 ? 8_000_000 : 5_000_000 });
-    chunksRef.current = [];
-    rec.ondataavailable = (e) => e.data.size > 0 && chunksRef.current.push(e.data);
-    rec.onstop = () => {
-      const actualMime = rec.mimeType || chunksRef.current[0]?.type || mimeType;
-      const b = new Blob(chunksRef.current, { type: actualMime.split(";")[0] ?? "video/webm" });
-      setBlob(b);
-      setVideoUrl(URL.createObjectURL(b));
-      const d = new Date();
-      const recordingName = `grabación${d.toLocaleDateString("es")} ${d.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" })}`;
-      setFileName(recordingName);
-      cleanup();
-      setPhase("done");
-      if (desktopMode) void saveDesktopRecording(b, recordingName);
-    };
-    recRef.current = rec;
-
-    rec.onerror = () => {
-      toast.error("No se pudo completar la grabación. Inténtalo de nuevo.");
-      rec.onstop = null;
-      if (rec.state !== "inactive") rec.stop();
-      cleanup();
-      setPhase("setup");
-    };
-
-    if (display.getVideoTracks()[0]?.readyState !== "live") {
-      cleanup();
-      setPhase("setup");
-      return;
-    }
-
-    if (!desktopMode) {
-      setPhase("countdown");
-      for (let i = 3; i > 0; i--) {
-        setCount(i);
-        await new Promise((r) => setTimeout(r, 1000));
-        if (display.getVideoTracks()[0]?.readyState === "ended") {
-          cleanup();
-          setPhase("setup");
-          return;
+      let micStream: MediaStream | null = null;
+      if (mic) {
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: micId ? { deviceId: { exact: micId } } : true });
+          streamsRef.current.push(micStream);
+        } catch {
+          toast.error("No se pudo usar el micrófono; se grabará sin él.");
         }
       }
-    }
-    rec.start(1000);
-    timeRef.current = { start: Date.now(), acc: 0 };
-    setElapsed(0);
-    setPaused(false);
-    busyRef.current = false;
-    setPreparing(false);
-    setPhase("recording");
+
+      const audioSources = [display, micStream].filter((s): s is MediaStream => !!s && s.getAudioTracks().length > 0);
+      if (systemAudio && display.getAudioTracks().length === 0) {
+        toast("Sin audio del sistema", { description: "Marca Â«Compartir audioÂ» en el diálogo del navegador para incluirlo." });
+      }
+      const tracks: MediaStreamTrack[] = [...capture.getVideoTracks()];
+      if (audioSources.length === 1) {
+        const source = audioSources[0];
+        if (source) tracks.push(...source.getAudioTracks());
+      } else if (audioSources.length > 1) {
+        const ctx = new AudioContext();
+        audioCtxRef.current = ctx;
+        const dest = ctx.createMediaStreamDestination();
+        audioSources.forEach((s) => ctx.createMediaStreamSource(s).connect(dest));
+        tracks.push(...dest.stream.getAudioTracks());
+      }
+      const combined = new MediaStream(tracks);
+
+      const mimeType = pickMime();
+      const rec = new MediaRecorder(combined, { mimeType, videoBitsPerSecond: h === 1080 ? 8_000_000 : 5_000_000 });
+      chunksRef.current = [];
+      rec.ondataavailable = (e) => e.data.size > 0 && chunksRef.current.push(e.data);
+      rec.onstop = () => {
+        const actualMime = rec.mimeType || chunksRef.current[0]?.type || mimeType;
+        const b = new Blob(chunksRef.current, { type: actualMime.split(";")[0] ?? "video/webm" });
+        setBlob(b);
+        setVideoUrl(URL.createObjectURL(b));
+        const d = new Date();
+        const recordingName = `grabación${d.toLocaleDateString("es")} ${d.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" })}`;
+        setFileName(recordingName);
+        cleanup();
+        setPhase("done");
+        if (desktopMode) void saveDesktopRecording(b, recordingName);
+      };
+      recRef.current = rec;
+
+      rec.onerror = () => {
+        toast.error("No se pudo completar la grabación. Inténtalo de nuevo.");
+        rec.onstop = null;
+        if (rec.state !== "inactive") rec.stop();
+        cleanup();
+        setPhase("setup");
+      };
+
+      if (display.getVideoTracks()[0]?.readyState !== "live") {
+        cleanup();
+        setPhase("setup");
+        return;
+      }
+
+      if (!desktopMode) {
+        setPhase("countdown");
+        for (let i = 3; i > 0; i--) {
+          setCount(i);
+          await new Promise((r) => setTimeout(r, 1000));
+          if (display.getVideoTracks()[0]?.readyState === "ended") {
+            cleanup();
+            setPhase("setup");
+            return;
+          }
+        }
+      }
+      rec.start(1000);
+      timeRef.current = { start: Date.now(), acc: 0 };
+      setElapsed(0);
+      setPaused(false);
+      busyRef.current = false;
+      setPreparing(false);
+      setPhase("recording");
     } catch {
       toast.error("No se pudo iniciar la grabación. Revisa los permisos o prueba en Chrome.");
       cleanup();
@@ -783,7 +831,7 @@ export function Recorder() {
                   style={noDragRegionStyle}
                 />
               </div>
-                {!frozenSnapshot ? (
+              {!frozenSnapshot ? (
                 <Button
                   type="button"
                   size="sm"
@@ -837,13 +885,16 @@ export function Recorder() {
               >
                 <Settings2 className="size-4" />
               </button>
-              
+
+              <Button size="icon" variant="ghost" onClick={() => window.desktopBridge?.minimize()} aria-label="Minimizar ventana" title="Minimizar" style={noDragRegionStyle}>
+                <Minus className="size-4" />
+              </Button>
               <Button size="icon" variant="ghost" onClick={handleRequestClose} aria-label="Cerrar ventana" title="Cerrar" style={noDragRegionStyle}>
                 <X className="size-4" />
               </Button>
             </div>
           </div>
-        </header>
+        </header >
         {audioSettingsOpen && (
           <div className="absolute inset-x-0 top-12 z-[100] flex justify-end bg-transparent px-2 pt-1.5 pointer-events-none">
             <div data-audio-settings="" className="electron-interactive w-72 rounded-xl border border-white/15 bg-zinc-900/95 p-3 text-white shadow-xl pointer-events-auto">
@@ -888,6 +939,104 @@ export function Recorder() {
                   <span>Grabar con traducción</span>
                   <span className="desktop-audio-settings-value">{recordWithTranslation ? "Activado" : "Desactivado"}</span>
                 </button>
+              )}
+              <button
+                type="button"
+                className="desktop-audio-settings-option"
+                aria-pressed={mangaMode}
+                style={noDragRegionStyle}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={() => setMangaMode((enabled) => !enabled)}
+              >
+                <BookOpen className="size-4" />
+                <span>Modo manga</span>
+                <span className="desktop-audio-settings-value">{mangaMode ? "Activado" : "Desactivado"}</span>
+              </button>
+              {mangaMode && (
+                <select
+                  aria-label="Idioma del manga"
+                  className="desktop-translation-mode-select"
+                  value={mangaLanguage}
+                  style={noDragRegionStyle}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onChange={(event) => setMangaLanguage(event.target.value)}
+                >
+                  <option value="ja">Japonés</option>
+                  <option value="en">Inglés</option>
+                  <option value="ko">Coreano</option>
+                  <option value="zh">Chino</option>
+                </select>
+              )}
+              <button
+                type="button"
+                className="desktop-audio-settings-option"
+                aria-pressed={azureConfigured}
+                aria-expanded={azureOpen}
+                style={noDragRegionStyle}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={() => setAzureOpen((open) => !open)}
+              >
+                <Zap className="size-4" />
+                <span>Acelerar con Azure</span>
+                <span className="desktop-audio-settings-value">{azureConfigured ? "Activado" : "Configurar"}</span>
+              </button>
+              {azureOpen && (
+                <div className="mt-2 space-y-2 rounded-lg border border-white/10 bg-black/30 p-2 text-xs" style={noDragRegionStyle}>
+                  <p className="text-white/70">
+                    Azure tiene un plan gratuito con cuota mensual propia. Cada persona usa su clave, que se guarda cifrada en este equipo.
+                  </p>
+                  <button
+                    type="button"
+                    className="w-full rounded-md border border-white/15 bg-white/10 px-2 py-1 text-left hover:bg-white/20"
+                    style={noDragRegionStyle}
+                    onClick={() => window.desktopBridge?.azureSignup()}
+                  >
+                    1. Crear cuenta y recurso en Azure
+                  </button>
+                  <p className="text-white/70">2. En el recurso, abre "Claves y punto de conexión" y copia una clave y la región.</p>
+                  <input
+                    type="password"
+                    aria-label="Clave de Azure"
+                    placeholder="Clave de Azure"
+                    autoComplete="off"
+                    className="w-full rounded-md border border-white/15 bg-zinc-800 px-2 py-1 text-white"
+                    style={noDragRegionStyle}
+                    value={azureKey}
+                    onChange={(event) => setAzureKey(event.target.value)}
+                  />
+                  <input
+                    type="text"
+                    aria-label="Región de Azure"
+                    placeholder="Región (por ejemplo: eastus)"
+                    autoComplete="off"
+                    className="w-full rounded-md border border-white/15 bg-zinc-800 px-2 py-1 text-white"
+                    style={noDragRegionStyle}
+                    value={azureRegion}
+                    onChange={(event) => setAzureRegion(event.target.value)}
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      className="flex-1 rounded-md border border-white/15 bg-white/10 px-2 py-1 hover:bg-white/20 disabled:opacity-50"
+                      style={noDragRegionStyle}
+                      disabled={azureBusy || !azureKey.trim() || !azureRegion.trim()}
+                      onClick={() => void saveAzure()}
+                    >
+                      3. Probar y guardar
+                    </button>
+                    {azureConfigured && (
+                      <button
+                        type="button"
+                        className="rounded-md border border-white/15 px-2 py-1 hover:bg-white/10"
+                        style={noDragRegionStyle}
+                        onClick={() => void clearAzure()}
+                      >
+                        Quitar
+                      </button>
+                    )}
+                  </div>
+                  {azureMessage && <p role="status" className="text-white/80">{azureMessage}</p>}
+                </div>
               )}
               <div className="desktop-audio-settings-heading">
                 <span>Calidad</span>
@@ -953,94 +1102,99 @@ export function Recorder() {
               </button>
             </div>
           </div>
-        )}
-                    {promoModal && (
-        <div
-          className="electron-interactive fixed inset-x-0 top-[56px] z-40 flex justify-center px-4"
-          style={noDragRegionStyle}
-        >
-          <div className="w-full max-w-md rounded-xl border border-amber-500/40 bg-zinc-950/95 p-4 text-white shadow-2xl backdrop-blur-md">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-white">
-                  {promoModal.title}
-                </h3>
-                {promoModal.description && (
-                  <p className="mt-1 text-xs text-zinc-300">
-                    {promoModal.description}
-                  </p>
+        )
+        }
+        {
+          promoModal && (
+            <div
+              className="electron-interactive fixed inset-x-0 top-[56px] z-40 flex justify-center px-4"
+              style={noDragRegionStyle}
+            >
+              <div className="w-full max-w-md rounded-xl border border-amber-500/40 bg-zinc-950/95 p-4 text-white shadow-2xl backdrop-blur-md">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">
+                      {promoModal.title}
+                    </h3>
+                    {promoModal.description && (
+                      <p className="mt-1 text-xs text-zinc-300">
+                        {promoModal.description}
+                      </p>
+                    )}
+                  </div>
+                  <a
+                    href={promoModal.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setPromoModal(null)}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="shrink-0 rounded-md border border-zinc-700 bg-zinc-800/80 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 hover:text-white"
+                    title="Cerrar"
+                  >
+                    Cerrar
+                  </a>
+                </div>
+                {promoModal.hotmartUrl && (
+                  <div className="mt-3 flex items-center justify-end">
+                    <a
+                      href={promoModal.hotmartUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setPromoModal(null)}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
+                    >
+                      {promoModal.hotmartCta || "Ver programa recomendado"}
+                    </a>
+                  </div>
                 )}
               </div>
-              <a
-                href={promoModal.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => setPromoModal(null)}
-                onPointerDown={(e) => e.stopPropagation()}
-                className="shrink-0 rounded-md border border-zinc-700 bg-zinc-800/80 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 hover:text-white"
-                title="Cerrar"
-              >
-                Cerrar
-              </a>
             </div>
-            {promoModal.hotmartUrl && (
-              <div className="mt-3 flex items-center justify-end">
-                <a
-                  href={promoModal.hotmartUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => setPromoModal(null)}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
-                >
-                  {promoModal.hotmartCta || "Ver programa recomendado"}
-                </a>
+          )
+        }
+
+        {
+          showExitDonation && (
+            <div
+              className="electron-interactive fixed inset-0 z-50 flex items-center justify-center bg-black/55 px-4 backdrop-blur-xs"
+              style={noDragRegionStyle}
+            >
+              <div className="w-full max-w-sm rounded-xl border border-rose-500/40 bg-zinc-950 p-5 text-white shadow-2xl">
+                <div className="flex items-center gap-2 text-rose-400">
+                  <Heart className="size-5 fill-rose-500/20" />
+                  <h3 className="text-sm font-semibold text-white">
+                    Te resultó útil SeeLens?
+                  </h3>
+                </div>
+                <p className="mt-2 text-xs leading-relaxed text-zinc-300">
+                  SeeLens es 100 % gratuito y funciona sin internet. Si deseas puedes apoyar su desarrollo con un café en Ko-fi.
+                </p>
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => window.desktopBridge?.close()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="rounded-md px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Salir
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleKofiDonateClick}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-rose-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-400"
+                  >
+                    <Heart className="size-3.5" />
+                    Donar en Ko-fi
+                  </button>
+
+                </div>
               </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {showExitDonation && (
-        <div
-          className="electron-interactive fixed inset-0 z-50 flex items-center justify-center bg-black/55 px-4 backdrop-blur-xs"
-          style={noDragRegionStyle}
-        >
-          <div className="w-full max-w-sm rounded-xl border border-rose-500/40 bg-zinc-950 p-5 text-white shadow-2xl">
-            <div className="flex items-center gap-2 text-rose-400">
-              <Heart className="size-5 fill-rose-500/20" />
-              <h3 className="text-sm font-semibold text-white">
-                Te resultó útil SeeLens?
-              </h3>
             </div>
-            <p className="mt-2 text-xs leading-relaxed text-zinc-300">
-              SeeLens es 100 % gratuito y funciona sin internet. Si deseas puedes apoyar su desarrollo con un café en Ko-fi.
-            </p>
-            <div className="mt-4 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => window.desktopBridge?.close()}
-                onPointerDown={(e) => e.stopPropagation()}
-                className="rounded-md px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
-              >
-                Salir
-              </button>
-                            <button
-                type="button"
-                onClick={handleKofiDonateClick}
-                onPointerDown={(e) => e.stopPropagation()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-rose-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-400"
-              >
-                <Heart className="size-3.5" />
-                Donar en Ko-fi
-              </button>
+          )
+        }
 
-            </div>
-          </div>
-        </div>
-      )}
 
-                 
 
 
         <AreaSelector
@@ -1055,116 +1209,118 @@ export function Recorder() {
           frozenImageUrl={frozenSnapshot?.dataUrl ?? null}
 
         />
-        {offlineManagerOpen && (
-          <div
-            className="electron-interactive absolute inset-0 z-[90] flex items-center justify-center bg-black/55 p-3"
-            onPointerDown={(event) => event.stopPropagation()}
-          >
-            <section
-              ref={offlineManagerCardRef}
-              className="offline-language-manager w-full max-w-[410px] rounded-xl border border-white/15 bg-zinc-900 p-4 text-white shadow-2xl"
-              aria-labelledby="offline-manager-title"
+        {
+          offlineManagerOpen && (
+            <div
+              className="electron-interactive absolute inset-0 z-[90] flex items-center justify-center bg-black/55 p-3"
+              onPointerDown={(event) => event.stopPropagation()}
             >
-              <h2 id="offline-manager-title" className="text-center text-base font-semibold">
-                Configuración inicial: Paquetes de idioma Offline
-              </h2>
-              <p className="mt-1 text-center text-xs text-zinc-300">
-                Descarga idiomas para traducir sin conexión a Internet.
-              </p>
-              <div className="mt-3 max-h-[190px] space-y-1 overflow-y-auto">
-                {offlinePacks.map((pack) => (
-                  <div key={pack.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-white/5">
-                    <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs">
-                      <input
-                        type="checkbox"
-                        checked={selectedOfflinePacks.includes(pack.id)}
-                        disabled={offlineDownloading}
-                        onChange={(event) => setSelectedOfflinePacks((selected) => (
-                          event.target.checked
-                            ? [...new Set([...selected, pack.id])]
-                            : selected.filter((id) => id !== pack.id)
-                        ))}
-                      />
-                      <span className="truncate">{pack.name}</span>
-                      <span className="shrink-0 text-zinc-400">{pack.size}</span>
-                    </label>
-                    <span className="shrink-0 text-[10px] text-emerald-300">
-                      {pack.downloaded ? "Descargado" : ""}
-                    </span>
-                    {pack.downloaded && (
-                      <button
-                        type="button"
-                        className="shrink-0 rounded px-1.5 py-1 text-[10px] text-red-300 hover:bg-white/10"
-                        disabled={offlineDownloading}
-                        style={noDragRegionStyle}
-                        onPointerDown={(event) => event.stopPropagation()}
-                        onClick={() => void deleteOfflinePack(pack.id)}
-                      >
-                        Eliminar
-                      </button>
-                    )}
-                  </div>
-                ))}
-                {offlinePacks.length === 0 && (
-                  <p className="py-4 text-center text-xs text-zinc-400">Cargando paquetesâ€¦</p>
-                )}
-              </div>
-              {offlineDownloadProgress !== null && (
-                <div className="mt-2" aria-live="polite">
-                  <div className="mb-1 flex justify-between text-xs text-zinc-300">
-                    <span>{offlineDownloading ? "Descargandoâ€¦" : "Progreso"}</span>
-                    <span>{offlineDownloadProgress}%</span>
-                  </div>
-                  <div
-                    className="h-2 overflow-hidden rounded-full bg-white/15"
-                    role="progressbar"
-                    aria-label="Progreso de descarga de paquetes Offline"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={offlineDownloadProgress}
-                  >
-                    <div className="h-full rounded-full bg-emerald-400 transition-[width]" style={{ width: `${offlineDownloadProgress}%` }} />
-                  </div>
+              <section
+                ref={offlineManagerCardRef}
+                className="offline-language-manager w-full max-w-[410px] rounded-xl border border-white/15 bg-zinc-900 p-4 text-white shadow-2xl"
+                aria-labelledby="offline-manager-title"
+              >
+                <h2 id="offline-manager-title" className="text-center text-base font-semibold">
+                  Configuración inicial: Paquetes de idioma Offline
+                </h2>
+                <p className="mt-1 text-center text-xs text-zinc-300">
+                  Descarga idiomas para traducir sin conexión a Internet.
+                </p>
+                <div className="mt-3 max-h-[190px] space-y-1 overflow-y-auto">
+                  {offlinePacks.map((pack) => (
+                    <div key={pack.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-white/5">
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={selectedOfflinePacks.includes(pack.id)}
+                          disabled={offlineDownloading}
+                          onChange={(event) => setSelectedOfflinePacks((selected) => (
+                            event.target.checked
+                              ? [...new Set([...selected, pack.id])]
+                              : selected.filter((id) => id !== pack.id)
+                          ))}
+                        />
+                        <span className="truncate">{pack.name}</span>
+                        <span className="shrink-0 text-zinc-400">{pack.size}</span>
+                      </label>
+                      <span className="shrink-0 text-[10px] text-emerald-300">
+                        {pack.downloaded ? "Descargado" : ""}
+                      </span>
+                      {pack.downloaded && (
+                        <button
+                          type="button"
+                          className="shrink-0 rounded px-1.5 py-1 text-[10px] text-red-300 hover:bg-white/10"
+                          disabled={offlineDownloading}
+                          style={noDragRegionStyle}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={() => void deleteOfflinePack(pack.id)}
+                        >
+                          Eliminar
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {offlinePacks.length === 0 && (
+                    <p className="py-4 text-center text-xs text-zinc-400">Cargando paquetesâ€¦</p>
+                  )}
                 </div>
-              )}
-              <div className="mt-3 flex flex-wrap justify-center gap-2">
-                <Button
-                  size="sm"
-                  disabled={offlineDownloading || offlinePacks.length === 0}
-                  style={noDragRegionStyle}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={() => void downloadSelectedOfflinePacks()}
-                >
-                  {offlineDownloading ? "Descargandoâ€¦" : "Descargar seleccionados"}
-                </Button>
-                {offlineSetupRequired ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={offlineDownloading}
-                    style={noDragRegionStyle}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onClick={() => finishOfflineSetup("online")}
-                  >
-                    Omitir por ahora (usar Online)
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={offlineDownloading}
-                    style={noDragRegionStyle}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onClick={() => setOfflineManagerOpen(false)}
-                  >
-                    Cerrar
-                  </Button>
+                {offlineDownloadProgress !== null && (
+                  <div className="mt-2" aria-live="polite">
+                    <div className="mb-1 flex justify-between text-xs text-zinc-300">
+                      <span>{offlineDownloading ? "Descargandoâ€¦" : "Progreso"}</span>
+                      <span>{offlineDownloadProgress}%</span>
+                    </div>
+                    <div
+                      className="h-2 overflow-hidden rounded-full bg-white/15"
+                      role="progressbar"
+                      aria-label="Progreso de descarga de paquetes Offline"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={offlineDownloadProgress}
+                    >
+                      <div className="h-full rounded-full bg-emerald-400 transition-[width]" style={{ width: `${offlineDownloadProgress}%` }} />
+                    </div>
+                  </div>
                 )}
-              </div>
-            </section>
-          </div>
-        )}
-      </div>
+                <div className="mt-3 flex flex-wrap justify-center gap-2">
+                  <Button
+                    size="sm"
+                    disabled={offlineDownloading || offlinePacks.length === 0}
+                    style={noDragRegionStyle}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={() => void downloadSelectedOfflinePacks()}
+                  >
+                    {offlineDownloading ? "Descargandoâ€¦" : "Descargar seleccionados"}
+                  </Button>
+                  {offlineSetupRequired ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={offlineDownloading}
+                      style={noDragRegionStyle}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={() => finishOfflineSetup("online")}
+                    >
+                      Omitir por ahora (usar Online)
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={offlineDownloading}
+                      style={noDragRegionStyle}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={() => setOfflineManagerOpen(false)}
+                    >
+                      Cerrar
+                    </Button>
+                  )}
+                </div>
+              </section>
+            </div>
+          )
+        }
+      </div >
     );
   }
 

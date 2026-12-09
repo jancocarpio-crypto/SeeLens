@@ -51,6 +51,11 @@ declare global {
       deleteOfflinePack: (packId: string) => Promise<boolean>;
       onOfflineDownloadProgress: (callback: (progress: DesktopOfflineDownloadProgress) => void) => () => void;
       minimize: () => void;
+      azureStatus: () => Promise<{ configured: boolean; region: string }>;
+      azureSave: (key: string, region: string) => Promise<{ ok: boolean; message: string }>;
+      azureClear: () => Promise<void>;
+      azureSignup: () => void;
+      setMangaLanguage: (language: string | null) => void;
       close: () => void;
       setTranslationEnabled: (enabled: boolean) => void;
       setTranslationPanelBounds: (bounds: { x: number; y: number; width: number; height: number } | null) => void;
@@ -62,4 +67,4 @@ declare global {
   }
 }
 
-export {};
+export { };
