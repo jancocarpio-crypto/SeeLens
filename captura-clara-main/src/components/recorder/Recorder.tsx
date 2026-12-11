@@ -1,6 +1,6 @@
 ﻿import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { Circle, Camera, Crop, Download, Heart, Languages, BookOpen, Zap, Mic, Minus, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
+import { Circle, Camera, Crop, Download, Heart, Languages, BookOpen, Sparkles, Zap, Mic, Minus, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -83,13 +83,16 @@ export function Recorder() {
   const [desktopTranslationEnabled, setDesktopTranslationEnabled] = useState(false);
   const [recordWithTranslation, setRecordWithTranslation] = useState(desktopMode);
   const [mangaMode, setMangaMode] = useState(false);
+  type GeminiPageState = { model: string; tier: string; pending: boolean; retranslating: boolean; error: string };
+  const [geminiPage, setGeminiPage] = useState<GeminiPageState>({ model: "", tier: "", pending: false, retranslating: false, error: "" });
+  useEffect(() => {
+    const update = (event: Event) => setGeminiPage((event as CustomEvent<GeminiPageState>).detail);
+    window.addEventListener("seelens:gemini-state", update);
+    return () => window.removeEventListener("seelens:gemini-state", update);
+  }, []);
   const [mangaLanguage, setMangaLanguage] = useState("ja");
-  const [azureOpen, setAzureOpen] = useState(false);
   const [azureConfigured, setAzureConfigured] = useState(false);
-  const [azureKey, setAzureKey] = useState("");
-  const [azureRegion, setAzureRegion] = useState("");
-  const [azureMessage, setAzureMessage] = useState("");
-  const [azureBusy, setAzureBusy] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [translationMode, setTranslationMode] = useState<DesktopTranslationMode>(() => {
     const savedMode = typeof window !== "undefined" ? localStorage.getItem("seelens_translation_mode") : null;
     return savedMode === "online" || savedMode === "offline" ? savedMode : "auto";
@@ -275,39 +278,22 @@ export function Recorder() {
     window.dispatchEvent(new Event("seelens:manga-changed"));
   }, [mangaMode, mangaLanguage]);
 
-   // Azure: cada persona usa su propia clave, que se guarda cifrada en este equipo.
+  // Azure: la clave se configura en una ventana aparte; aquí solo se muestra si está activa.
   useEffect(() => {
-    void window.desktopBridge?.azureStatus().then((status) => {
-      setAzureConfigured(status.configured);
-      if (status.region) setAzureRegion(status.region);
-    }).catch(() => undefined);
+    const bridge = window.desktopBridge;
+    void bridge?.azureStatus().then((status) => setAzureConfigured(status.configured)).catch(() => undefined);
+    return bridge?.onAzureStatusChanged?.((status) => setAzureConfigured(status.configured));
   }, []);
 
-  const saveAzure = async () => {
+  // Gemini: la clave se configura en una ventana aparte; aquí solo se muestra si está activa.
+  useEffect(() => {
     const bridge = window.desktopBridge;
-    if (!bridge || azureBusy) return;
-    setAzureBusy(true);
-    setAzureMessage("Probando la clave…");
-    try {
-      const result = await bridge.azureSave(azureKey.trim(), azureRegion.trim());
-      setAzureMessage(result.message);
-      if (result.ok) {
-        setAzureConfigured(true);
-        setAzureKey("");
-      }
-    } catch (error) {
-      setAzureMessage(error instanceof Error ? error.message : "No se pudo guardar la clave.");
-    } finally {
-      setAzureBusy(false);
-    }
-  };
-
-  const clearAzure = async () => {
-    await window.desktopBridge?.azureClear();
-    setAzureConfigured(false);
-    setAzureKey("");
-    setAzureMessage("Clave eliminada.");
-  };
+    void bridge?.geminiStatus?.().then((status) => setGeminiConfigured(status.configured)).catch(() => undefined);
+    return bridge?.onGeminiStatusChanged?.((status) => {
+      setGeminiConfigured(status.configured);
+      window.dispatchEvent(new Event("seelens:manga-changed")); // reescanea con el motor nuevo
+    });
+  }, []);
 
   const finishOfflineSetup = (mode?: DesktopTranslationMode) => {
     localStorage.setItem("seelens_offline_wizard_done", "true");
@@ -505,10 +491,44 @@ export function Recorder() {
     setShowExitDonation(false);
   };
 
-
   const [frozenSnapshot, setFrozenSnapshot] = useState<{
     dataUrl: string;
   } | null>(null);
+
+  useEffect(() => {
+    const onSaved = (event: Event) => {
+      if ((event as CustomEvent<{ ok: boolean }>).detail?.ok) {
+        setFrozenSnapshot(null); // Reanuda (descongela) automáticamente la ventana
+        toast.success("Imagen guardada");
+      } else {
+        toast.error("No se pudo guardar la imagen JPG");
+      }
+    };
+    window.addEventListener("seelens:jpg-saved", onSaved);
+    return () => window.removeEventListener("seelens:jpg-saved", onSaved);
+  }, []);
+
+  // Bloquea el cambio de tamaño de la ventana mientras hay una captura congelada
+  useEffect(() => {
+    const bridge = window.desktopBridge as { setWindowResizable?: (r: boolean) => void } | undefined;
+    bridge?.setWindowResizable?.(frozenSnapshot === null);
+  }, [frozenSnapshot]);
+
+
+  // Al mover o redimensionar la ventana en vivo, se apaga "Traducir / Traducir manga"
+  // para reenfocar el área. Con una captura congelada NO se apaga: la imagen no cambia.
+  const frozenRef = useRef(false);
+  frozenRef.current = frozenSnapshot !== null;
+  useEffect(() => {
+    const bridge = window.desktopBridge;
+    if (!bridge) return;
+    return bridge.onWindowInteraction((moving) => {
+      if (moving && !frozenRef.current) {
+        setDesktopTranslationEnabled(false);
+        bridge.setTranslationEnabled(false);
+      }
+    });
+  }, []);
 
   const captureAreaDataUrl = async (): Promise<string> => {
     const stream = await navigator.mediaDevices.getDisplayMedia({
@@ -555,27 +575,15 @@ export function Recorder() {
     try {
       const dataUrl = await captureAreaDataUrl();
       setFrozenSnapshot({ dataUrl });
-
     } catch {
       toast.error("No se pudo congelar la pantalla");
     }
   };
 
-  const saveFrozenJpg = async () => {
+  // Guarda exactamente lo que se ve: la imagen congelada con el texto traducido encima.
+  const saveFrozenJpg = () => {
     if (!frozenSnapshot) return;
-    try {
-      const finalUrl = desktopTranslationEnabled
-        ? await captureAreaDataUrl()
-        : frozenSnapshot.dataUrl;
-      const link = document.createElement("a");
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-      link.download = `SeeLens-captura-${stamp}.jpg`;
-      link.href = finalUrl;
-      link.click();
-
-    } catch {
-      toast.error("No se pudo guardar la imagen JPG");
-    }
+    window.dispatchEvent(new Event("seelens:save-jpg"));
   };
 
 
@@ -787,14 +795,134 @@ export function Recorder() {
               <span>Area de captura</span>
             </div>
             <div className="desktop-toolbar-controls electron-interactive">
+              {!frozenSnapshot ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void freezeScreenshot()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  title="Congelar pantalla para traducir y guardar JPG"
+                  style={noDragRegionStyle}
+                >
+                  <Camera className="size-3.5" />
+                  Capturar
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    onClick={saveFrozenJpg}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    title="Guardar imagen en JPG (con la traducción que ves)"
+                    style={noDragRegionStyle}
+                  >
+                    <Download className="size-3.5" />
+                    Guardar JPG
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setFrozenSnapshot(null);
+                      setTranslationEnabled(false);
+                    }}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    title="Volver a vista en vivo"
+                    style={noDragRegionStyle}
+                  >
+                    Reanudar
+                  </Button>
+                </>
+              )}
+          
+              <div
+                className={`desktop-translation-toggle${mangaMode ? " rounded-full ring-2 ring-amber-400 text-amber-300" : ""}`}
+                title={mangaMode ? `Traducción de manga activa (${mangaLanguage.toUpperCase()})` : undefined}
+              >
+                {mangaMode ? (
+                  <span
+                    className="inline-flex h-4 min-w-[1.25rem] items-center justify-center rounded border border-amber-400 px-0.5 text-[9px] font-bold leading-none"
+                    aria-hidden="true"
+                  >
+                    {mangaLanguage.toUpperCase()}
+                  </span>
+                ) : (
+                  <Languages className="size-4" aria-hidden="true" />
+                )}
+                {mangaMode ? (
+                  <span className="flex flex-col text-[10px] font-semibold leading-[1.1]">
+                    <span>Traducir</span>
+                    <span>manga</span>
+                  </span>
+                ) : (
+                  <span>Traducir</span>
+                )}
+                <Switch
+                  aria-label={mangaMode ? "Auto-traducción de manga en vivo" : "Auto-traducción en vivo"}
+                  checked={desktopTranslationEnabled}
+                  onCheckedChange={setTranslationEnabled}
+                  style={noDragRegionStyle}
+                />
+              </div>
+
+              {mangaMode && geminiPage.pending && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-black hover:bg-amber-300"
+                  title="Traducir esta página con Gemini 3.5 Flash-Lite"
+                  aria-label="Traducir esta página con Gemini"
+                  style={noDragRegionStyle}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => window.dispatchEvent(new Event("seelens:translate-page"))}
+                >
+                  <BookOpen className="size-3" />
+                  Traducir página
+                </button>
+              )}
+
+              {mangaMode && (
+                <button
+                  type="button"
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white disabled:opacity-60 ${geminiPage.error ? "bg-red-500/90 hover:bg-red-400" : "bg-violet-500/90 hover:bg-violet-400"
+                    }`}
+                  title={
+                    geminiPage.error
+                      ? `${geminiPage.error} Pulsa para intentarlo otra vez.`
+                      : geminiPage.tier === "quality"
+                        ? `Esta página ya está traducida con ${geminiPage.model}.`
+                        : "Si la traducción no quedó bien, pulsa para re-traducir esta página con Gemini 3.5 Flash."
+                  }
+                  aria-label="Re-traducir esta página con Gemini 3.5 Flash"
+                  aria-busy={geminiPage.retranslating}
+                  style={noDragRegionStyle}
+                  disabled={geminiPage.retranslating || geminiPage.tier === "quality"}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => window.dispatchEvent(new Event("seelens:retranslate-hd"))}
+                >
+                  <Sparkles className={`size-3${geminiPage.retranslating ? " animate-spin" : ""}`} />
+                  {geminiPage.retranslating
+                    ? "Re-traduciendo…"
+                    : geminiPage.error
+                      ? "Falló · reintentar"
+                      : geminiPage.tier === "quality"
+                        ? "Re-traducida ✓"
+                        : "Re-traducir"}
+                </button>
+              )}
+
+
               {phase === "setup" && (
                 <Button size="sm" onClick={() => void start()} disabled={!supported || preparing} title="Iniciar grabacióndel área" style={noDragRegionStyle}>
-                  <Circle className="size-3 fill-current" />{preparing ? "Preparandoâ€¦" : "Grabar"}
+                  <Circle className="size-3 fill-current" />{preparing ? "Preparando..." : "Grabar"}
                 </Button>
               )}
               {phase === "selecting" && (
                 <>
-                  <span className="desktop-status">Preparando capturaâ€¦</span>
+                  <span className="desktop-status">Preparando captura...</span>
                   <Button size="sm" variant="ghost" onClick={() => { cleanup(); setPhase("setup"); }} style={noDragRegionStyle}>Cancelar</Button>
                 </>
               )}
@@ -821,60 +949,10 @@ export function Recorder() {
                   </Button>
                 </>
               )}
-              <div className="desktop-translation-toggle">
-                <Languages className="size-4" aria-hidden="true" />
-                <span>Traducir</span>
-                <Switch
-                  aria-label="Auto-traducción en vivo"
-                  checked={desktopTranslationEnabled}
-                  onCheckedChange={setTranslationEnabled}
-                  style={noDragRegionStyle}
-                />
-              </div>
-              {!frozenSnapshot ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => void freezeScreenshot()}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  title="Congelar pantalla para traducir y guardar JPG"
-                  style={noDragRegionStyle}
-                >
-                  <Camera className="size-3.5" />
-                  Capturar
-                </Button>
-              ) : (
-                <>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="default"
-                    onClick={() => void saveFrozenJpg()}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    title="Guardar imagen en JPG"
-                    style={noDragRegionStyle}
-                  >
-                    <Download className="size-3.5" />
-                    Guardar JPG
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => setFrozenSnapshot(null)}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    title="Volver a vista en vivo"
-                    style={noDragRegionStyle}
-                  >
-                    Reanudar
-                  </Button>
-                </>
-              )}
-
+              
               <button
                 type="button"
-                className="desktop-audio-settings-toggle"
+                className={`desktop-audio-settings-toggle${mangaMode ? " ring-2 ring-amber-400" : ""}`}
                 data-audio-settings=""
                 aria-label="Configuración de audio"
                 aria-expanded={audioSettingsOpen}
@@ -897,7 +975,7 @@ export function Recorder() {
         </header >
         {audioSettingsOpen && (
           <div className="absolute inset-x-0 top-12 z-[100] flex justify-end bg-transparent px-2 pt-1.5 pointer-events-none">
-            <div data-audio-settings="" className="electron-interactive w-72 rounded-xl border border-white/15 bg-zinc-900/95 p-3 text-white shadow-xl pointer-events-auto">
+            <div data-audio-settings="" className="electron-interactive w-72 max-h-[calc(100vh-4rem)] overflow-y-auto overscroll-contain rounded-xl border border-white/15 bg-zinc-900/95 p-3 text-white shadow-xl pointer-events-auto">
               <button
                 type="button"
                 className="desktop-audio-settings-option"
@@ -952,6 +1030,7 @@ export function Recorder() {
                 <span>Modo manga</span>
                 <span className="desktop-audio-settings-value">{mangaMode ? "Activado" : "Desactivado"}</span>
               </button>
+
               {mangaMode && (
                 <select
                   aria-label="Idioma del manga"
@@ -959,85 +1038,48 @@ export function Recorder() {
                   value={mangaLanguage}
                   style={noDragRegionStyle}
                   onPointerDown={(event) => event.stopPropagation()}
-                  onChange={(event) => setMangaLanguage(event.target.value)}
+                  onChange={(event) => {
+                    setMangaLanguage(event.target.value);
+                    setAudioSettingsOpen(false);
+                  }}
                 >
-                  <option value="ja">Japonés</option>
-                  <option value="en">Inglés</option>
-                  <option value="ko">Coreano</option>
-                  <option value="zh">Chino</option>
+                  <option value="ja">Japonés - Español</option>
+                  <option value="en">Inglés - Español</option>
+                  
                 </select>
               )}
+
               <button
                 type="button"
                 className="desktop-audio-settings-option"
                 aria-pressed={azureConfigured}
-                aria-expanded={azureOpen}
                 style={noDragRegionStyle}
                 onPointerDown={(event) => event.stopPropagation()}
-                onClick={() => setAzureOpen((open) => !open)}
+                onClick={() => {
+                  setAudioSettingsOpen(false);
+                  window.desktopBridge?.azureOpenKeyWindow?.();
+                }}
               >
                 <Zap className="size-4" />
                 <span>Acelerar con Azure</span>
                 <span className="desktop-audio-settings-value">{azureConfigured ? "Activado" : "Configurar"}</span>
               </button>
-              {azureOpen && (
-                <div className="mt-2 space-y-2 rounded-lg border border-white/10 bg-black/30 p-2 text-xs" style={noDragRegionStyle}>
-                  <p className="text-white/70">
-                    Azure tiene un plan gratuito con cuota mensual propia. Cada persona usa su clave, que se guarda cifrada en este equipo.
-                  </p>
-                  <button
-                    type="button"
-                    className="w-full rounded-md border border-white/15 bg-white/10 px-2 py-1 text-left hover:bg-white/20"
-                    style={noDragRegionStyle}
-                    onClick={() => window.desktopBridge?.azureSignup()}
-                  >
-                    1. Crear cuenta y recurso en Azure
-                  </button>
-                  <p className="text-white/70">2. En el recurso, abre "Claves y punto de conexión" y copia una clave y la región.</p>
-                  <input
-                    type="password"
-                    aria-label="Clave de Azure"
-                    placeholder="Clave de Azure"
-                    autoComplete="off"
-                    className="w-full rounded-md border border-white/15 bg-zinc-800 px-2 py-1 text-white"
-                    style={noDragRegionStyle}
-                    value={azureKey}
-                    onChange={(event) => setAzureKey(event.target.value)}
-                  />
-                  <input
-                    type="text"
-                    aria-label="Región de Azure"
-                    placeholder="Región (por ejemplo: eastus)"
-                    autoComplete="off"
-                    className="w-full rounded-md border border-white/15 bg-zinc-800 px-2 py-1 text-white"
-                    style={noDragRegionStyle}
-                    value={azureRegion}
-                    onChange={(event) => setAzureRegion(event.target.value)}
-                  />
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      className="flex-1 rounded-md border border-white/15 bg-white/10 px-2 py-1 hover:bg-white/20 disabled:opacity-50"
-                      style={noDragRegionStyle}
-                      disabled={azureBusy || !azureKey.trim() || !azureRegion.trim()}
-                      onClick={() => void saveAzure()}
-                    >
-                      3. Probar y guardar
-                    </button>
-                    {azureConfigured && (
-                      <button
-                        type="button"
-                        className="rounded-md border border-white/15 px-2 py-1 hover:bg-white/10"
-                        style={noDragRegionStyle}
-                        onClick={() => void clearAzure()}
-                      >
-                        Quitar
-                      </button>
-                    )}
-                  </div>
-                  {azureMessage && <p role="status" className="text-white/80">{azureMessage}</p>}
-                </div>
-              )}
+
+              <button
+                type="button"
+                className="desktop-audio-settings-option"
+                aria-pressed={geminiConfigured}
+                style={noDragRegionStyle}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={() => {
+                  setAudioSettingsOpen(false);
+                  window.desktopBridge?.geminiOpenKeyWindow?.();
+                }}
+              >
+                <Sparkles className="size-4" />
+                <span>Manga con IA (Gemini)</span>
+                <span className="desktop-audio-settings-value">{geminiConfigured ? "Activado" : "Configurar"}</span>
+              </button>
               <div className="desktop-audio-settings-heading">
                 <span>Calidad</span>
               </div>
@@ -1261,13 +1303,13 @@ export function Recorder() {
                     </div>
                   ))}
                   {offlinePacks.length === 0 && (
-                    <p className="py-4 text-center text-xs text-zinc-400">Cargando paquetesâ€¦</p>
+                    <p className="py-4 text-center text-xs text-zinc-400">Cargando paquetes...</p>
                   )}
                 </div>
                 {offlineDownloadProgress !== null && (
                   <div className="mt-2" aria-live="polite">
                     <div className="mb-1 flex justify-between text-xs text-zinc-300">
-                      <span>{offlineDownloading ? "Descargandoâ€¦" : "Progreso"}</span>
+                      <span>{offlineDownloading ? "Descargando..." : "Progreso"}</span>
                       <span>{offlineDownloadProgress}%</span>
                     </div>
                     <div
@@ -1290,7 +1332,7 @@ export function Recorder() {
                     onPointerDown={(event) => event.stopPropagation()}
                     onClick={() => void downloadSelectedOfflinePacks()}
                   >
-                    {offlineDownloading ? "Descargandoâ€¦" : "Descargar seleccionados"}
+                    {offlineDownloading ? "Descargando..." : "Descargar seleccionados"}
                   </Button>
                   {offlineSetupRequired ? (
                     <Button
@@ -1383,7 +1425,7 @@ export function Recorder() {
               disabled={!supported || preparing}
               className="mt-8 h-auto gap-3 rounded-full px-9 py-4 text-lg font-semibold shadow-glow transition hover:scale-[1.03]"
             >
-              {area ? <Crop /> : <Circle className="fill-current" />}{preparing ? "Preparandoâ€¦" : area ? "Elegir pantalla o ventana" : "Iniciar Grabación"}
+              {area ? <Crop /> : <Circle className="fill-current" />}{preparing ? "Preparando..." : area ? "Elegir pantalla o ventana" : "Iniciar Grabación"}
             </Button>
             {!supported && <p className="mt-3 text-sm text-destructive">Tu navegador no permite grabar la pantalla. Usa Chrome, Edge o Firefox en una computadora.</p>}
             {camera && <p className="mt-3 text-xs text-muted-foreground">Consejo: para que la cámara aparezca en el video, comparte la pantalla completa o usa la ventana flotante.</p>}
@@ -1403,7 +1445,7 @@ export function Recorder() {
           <div className="mt-6 flex flex-wrap justify-center gap-3">
             <Button variant="outline" disabled={preparing} onClick={() => { cleanup(); setPhase("setup"); }}><X /> Cancelar</Button>
             <Button disabled={!areaReady || preparing} onClick={() => { if (displayStream) void beginRecording(displayStream); }}>
-              <Circle className="fill-current" />{preparing ? "Preparandoâ€¦" : "Iniciar Grabación"}
+              <Circle className="fill-current" />{preparing ? "Preparando..." : "Iniciar Grabación"}
             </Button>
           </div>
         )}

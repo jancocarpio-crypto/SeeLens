@@ -1,9 +1,14 @@
+// ARCHIVO: electron/preload.cjs  (versión con Gemini)
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("desktopBridge", {
   isDesktop: true,
   startLiveCapture: () => ipcRenderer.invoke("desktop:start-live-capture"),
   canCaptureBehindWindow: () => ipcRenderer.invoke("desktop:can-capture-behind-window"),
+  saveJpg: (dataUrl, defaultFileName) =>
+    ipcRenderer.invoke("desktop:save-jpg", dataUrl, defaultFileName),
+  setWindowResizable: (resizable) => ipcRenderer.send("desktop:set-window-resizable", resizable),
+  
   onLiveFrame: (callback) => {
     const listener = (_event, frame) => callback(new Uint8Array(frame));
     ipcRenderer.on("desktop:live-frame", listener);
@@ -32,7 +37,26 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   azureSave: (key, region) => ipcRenderer.invoke("desktop:azure-save", key, region),
   azureClear: () => ipcRenderer.invoke("desktop:azure-clear"),
   azureSignup: () => ipcRenderer.send("desktop:azure-signup"),
+  azureOpenKeyWindow: () => ipcRenderer.send("desktop:azure-open-key-window"),
+  onAzureStatusChanged: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on("desktop:azure-status-changed", listener);
+    return () => ipcRenderer.removeListener("desktop:azure-status-changed", listener);
+  },
   setMangaLanguage: (language) => ipcRenderer.send("desktop:set-manga-language", language),
+  // Motor Gemini del Modo Manga
+  mangaGeminiTranslate: (dataUrl, options) => ipcRenderer.invoke("desktop:manga-gemini", dataUrl, options),
+  geminiStatus: () => ipcRenderer.invoke("desktop:gemini-status"),
+  geminiSave: (key) => ipcRenderer.invoke("desktop:gemini-save", key),
+  geminiSaveFromClipboard: () => ipcRenderer.invoke("desktop:gemini-save-clipboard"),
+  geminiClear: () => ipcRenderer.invoke("desktop:gemini-clear"),
+  geminiSignup: () => ipcRenderer.send("desktop:gemini-signup"),
+  geminiOpenKeyWindow: () => ipcRenderer.send("desktop:gemini-open-key-window"),
+  onGeminiStatusChanged: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on("desktop:gemini-status-changed", listener);
+    return () => ipcRenderer.removeListener("desktop:gemini-status-changed", listener);
+  },
   close: () => ipcRenderer.send("desktop:close"),
   setTranslationEnabled: (enabled) => ipcRenderer.send("desktop:set-translation-enabled", enabled),
   setTranslationPanelBounds: (bounds) => ipcRenderer.send("desktop:set-translation-panel-bounds", bounds),

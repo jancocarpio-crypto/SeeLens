@@ -1,9 +1,11 @@
+// ARCHIVO: src/components/recorder/useScreenTranslation.ts  (v7 · misma página aunque cambie la resolución, p. ej. al congelar)
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import type { CropRect } from "./crop";
 import type {
   DesktopOcrLine,
   DesktopOcrResult,
+  DesktopMangaGeminiResult,
   DesktopTranslatedLine,
   DesktopTranslationMode,
 } from "@/types/desktop";
@@ -35,6 +37,58 @@ type Session = {
 
 // Tiempo máximo que se espera a que la imagen deje de cambiar (por ejemplo, un video en reproducción).
 const MAX_STABILITY_WAIT_MS = 3000;
+
+// ===== "Misma página": evita re-enviar a Gemini por cambios mínimos =====
+// La firma exacta (canvasSignature) cambia con cualquier píxel: el cursor, un parpadeo,
+// un GIF o el ruido de la captura. Eso provocaba otra llamada a Gemini y, si Google
+// respondía 429/503, la traducción buena se reemplazaba por la del OCR de Windows.
+// Aquí se compara una miniatura de 32x32 en grises: si cambió menos del 3 %, es la misma página.
+const FINGERPRINT_SIZE = 32;
+const FINGERPRINT_PIXEL_DELTA = 24;
+const FINGERPRINT_MAX_CHANGED = 0.03;
+
+type PageFingerprint = { width: number; height: number; pixels: Uint8Array };
+
+function pageFingerprint(canvas: HTMLCanvasElement): PageFingerprint | null {
+  const small = document.createElement("canvas");
+  small.width = FINGERPRINT_SIZE;
+  small.height = FINGERPRINT_SIZE;
+  const ctx = small.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(canvas, 0, 0, FINGERPRINT_SIZE, FINGERPRINT_SIZE);
+  const data = ctx.getImageData(0, 0, FINGERPRINT_SIZE, FINGERPRINT_SIZE).data;
+  const pixels = new Uint8Array(FINGERPRINT_SIZE * FINGERPRINT_SIZE);
+  for (let i = 0; i < pixels.length; i += 1) {
+    const p = i * 4;
+    pixels[i] = ((data[p] ?? 0) * 299 + (data[p + 1] ?? 0) * 587 + (data[p + 2] ?? 0) * 114) / 1000;
+  }
+  return { width: canvas.width, height: canvas.height, pixels };
+}
+
+function isSamePage(previous: PageFingerprint | null, next: PageFingerprint | null): boolean {
+  if (!previous || !next) return false;
+  // Se compara la proporción, no el tamaño exacto: al congelar la pantalla la imagen
+  // puede tener otra resolución pero sigue siendo la misma página.
+  const previousRatio = previous.width / Math.max(1, previous.height);
+  const nextRatio = next.width / Math.max(1, next.height);
+  if (Math.abs(previousRatio - nextRatio) / Math.max(previousRatio, nextRatio) > 0.03) return false;
+  let changed = 0;
+  for (let i = 0; i < next.pixels.length; i += 1) {
+    if (Math.abs((next.pixels[i] ?? 0) - (previous.pixels[i] ?? 0)) > FINGERPRINT_PIXEL_DELTA) changed += 1;
+  }
+  return changed / next.pixels.length < FINGERPRINT_MAX_CHANGED;
+}
+
+// Mensajes claros para el botón "Re-traducir".
+function friendlyGeminiError(reason: string): string {
+  if (reason === "no-key") return "Configura tu clave en Ajustes → Manga con IA (Gemini).";
+  if (reason === "manga-off") return "Activa el modo manga.";
+  if (/503|high demand/i.test(reason)) return "Gemini 3.5 Flash está saturado ahora mismo. Inténtalo en unos segundos.";
+  if (/429/.test(reason)) return "Se alcanzó el límite de peticiones de Gemini. Espera un minuto.";
+  if (/tiempo de espera/i.test(reason)) return "Gemini tardó demasiado en responder. Inténtalo de nuevo.";
+  if (/^en pausa/i.test(reason)) return `Gemini está ${reason}.`;
+  return reason;
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
@@ -75,6 +129,29 @@ export function useScreenTranslation(
   const targetLanguageCacheRef = useRef(new Map<string, string>());
   const runRef = useRef<() => Promise<void>>(async () => undefined);
   const lastSignatureRef = useRef<string>("");
+  // Modo híbrido de Gemini: true = el próximo escaneo usa el modelo HD ("Re-traducir HD").
+  const qualityRequestRef = useRef(false);
+  // Miniatura de la página cuya traducción está en pantalla en modo manga (de Gemini o,
+  // si Gemini falló al pulsar, del OCR de Windows). Mientras sea la misma página, no se toca.
+  const geminiPageRef = useRef<PageFingerprint | null>(null);
+  // Estado del botón "Re-traducir".
+  const [retranslating, setRetranslating] = useState(false);
+    // Aviso corto para el usuario: solo problemas importantes. Se oculta solo a los 6 s.
+  const [notice, setNotice] = useState("");
+  const noticeTimerRef = useRef<number | undefined>(undefined);
+  const showNotice = useCallback((message: string) => {
+    window.clearTimeout(noticeTimerRef.current);
+    setNotice(message);
+    if (message) noticeTimerRef.current = window.setTimeout(() => setNotice(""), 6000);
+  }, []);
+  const [retranslateError, setRetranslateError] = useState("");
+  // true = el próximo escaneo lo pidió el usuario (puede gastar cuota de Gemini).
+  const manualRequestRef = useRef(false);
+  // Modo manga con Gemini: hay una página nueva esperando a que el usuario pulse "Traducir página".
+  const [pendingPage, setPendingPage] = useState(false);
+  // Modelo de Gemini que produjo la traducción visible ("" si vino de Windows OCR).
+  const [geminiModel, setGeminiModel] = useState("");
+  const [geminiTier, setGeminiTier] = useState<"fast" | "quality" | "">("");
   const candidateSignatureRef = useRef<string>("");
   const waitingSinceRef = useRef<number>(0);
 
@@ -175,6 +252,112 @@ export function useScreenTranslation(
       const bridge = window.desktopBridge;
       if (!bridge) throw new Error("Windows.Media.Ocr solo está disponible en la aplicación Electron para Windows.");
 
+      // ===== Modo Manga con Gemini: OCR + globos + traducción contextual en un solo paso =====
+      // Si el modo manga está apagado, no hay clave, está en pausa o falla, se sigue con Windows OCR.
+      let geminiNote = "";
+      // Página que se queda "fijada" si Gemini falla al pulsar y se traduce con el OCR de Windows.
+      let fallbackFingerprint: PageFingerprint | null = null;
+      if (remoteFallbackAllowed && translationMode !== "offline" && typeof bridge.mangaGeminiTranslate === "function") {
+        const wantQuality = qualityRequestRef.current;
+        qualityRequestRef.current = false;
+        const manual = manualRequestRef.current || wantQuality;
+        manualRequestRef.current = false;
+        const fingerprint = pageFingerprint(image);
+        // Misma página que ya tradujo Gemini (solo cambió el cursor, un parpadeo...): se conserva.
+        if (!manual && isSamePage(geminiPageRef.current, fingerprint)) {
+          updateDiagnostic(diagnosticId, {
+            ocr: "Gemini: omitido (misma página, solo cambios mínimos)",
+            translation: "Traducción: se conserva la que está en pantalla",
+          });
+          setStatus("");
+          return;
+        }
+        let gemini: DesktopMangaGeminiResult;
+        try {
+          if (manual) setStatus(wantQuality ? "Re-traduciendo con Gemini 3.5 Flash…" : "Leyendo globos con Gemini…");
+          gemini = await bridge.mangaGeminiTranslate(dataUrl, { quality: wantQuality, manual });
+        } catch (geminiError) {
+          gemini = { handled: false, reason: errorText(geminiError) };
+        }
+        if (!session.active) return;
+        // Si falla la re-traducción HD se conserva la traducción que ya está en pantalla.
+        if (wantQuality && !gemini.handled) {
+          const message = friendlyGeminiError(gemini.reason);
+          setRetranslateError(message);
+          setStatus(`No se pudo re-traducir: ${message}`);
+            showNotice(`No se pudo re-traducir: ${message}`);
+          updateDiagnostic(diagnosticId, {
+            ocr: `Gemini HD falló: ${gemini.reason}`,
+            translation: "Traducción: se conserva la que está en pantalla",
+          });
+          return;
+        }
+        // Página nueva en modo manga: no se gasta cuota hasta que el usuario pulse "Traducir página".
+        if (!gemini.handled && gemini.reason === "needs-click") {
+          geminiPageRef.current = null;
+          setRetranslateError("");
+          setTranslatedLines([]);
+          setText("");
+          setDetectedText("");
+          setIsTranslated(false);
+          setGeminiModel("");
+          setGeminiTier("");
+          setPendingPage(true);
+          setStatus("Página nueva: pulsa “Traducir página” para traducirla con Gemini.");
+          updateDiagnostic(diagnosticId, {
+            ocr: "Gemini: en espera (página nueva, falta pulsar Traducir página)",
+            translation: "Traducción: no solicitada",
+          });
+          return;
+        }
+        if (gemini.handled) {
+          geminiPageRef.current = fingerprint;
+          setPendingPage(false);
+          setRetranslateError("");
+          setGeminiModel(gemini.model);
+          setGeminiTier(gemini.tier);
+          const geminiLines = gemini.lines;
+          const translatedText = geminiLines.map((line) => line.translatedText).join(" ");
+          recognizedText = geminiLines.map((line) => line.text).join(" ");
+          updateDiagnostic(diagnosticId, {
+            ocr: `Gemini ${gemini.tier === "quality" ? "HD" : "rápido"} (${gemini.model}): ${geminiLines.length} globos ${JSON.stringify(geminiLines.map(({ text, rect }) => ({ text, rect })))}`,
+            translation: `Traducción (Gemini): ${JSON.stringify(translatedText)}`,
+          });
+          setImageSize({ width: gemini.imageWidth, height: gemini.imageHeight });
+          setLanguage(languageName(gemini.sourceLanguage));
+          setDetectedText(recognizedText);
+          if (geminiLines.length === 0) {
+            setTranslatedLines([]);
+            setText("");
+            setStatus("Gemini no encontró globos con texto en esta área.");
+              showNotice("No se encontró texto para traducir en esta área.");
+            setIsTranslated(false);
+            return;
+          }
+          setTranslatedLines(geminiLines);
+            showNotice("");
+          setText(translatedText);
+          setStatus("");
+          setIsTranslated(true);
+          return;
+        }
+        if (gemini.reason === "no-key") {
+          showNotice("Configura tu clave de Gemini en Ajustes para traducir manga con IA.");
+        }
+        if (gemini.reason !== "manga-off" && gemini.reason !== "no-key") {
+          geminiNote = `Gemini no disponible (${gemini.reason}) → Windows.Media.Ocr. `;
+          setStatus("Gemini no respondió; usando OCR de Windows…");
+            showNotice("Gemini no está disponible ahora; se usó la traducción básica.");
+          // La traducción del OCR queda fijada a esta página hasta que cambie de verdad.
+          fallbackFingerprint = fingerprint;
+        }
+      }
+      geminiPageRef.current = fallbackFingerprint;
+      manualRequestRef.current = false;
+      setPendingPage(false);
+      setGeminiModel("");
+      setGeminiTier("");
+
       ocrStarted = true;
       let ocrResult: DesktopOcrResult = await bridge.ocrImage(dataUrl);
       if (hasDarkOcrRegions(image)) {
@@ -188,7 +371,7 @@ export function useScreenTranslation(
         }
       }
       updateDiagnostic(diagnosticId, {
-        ocr: `Texto crudo OCR: ${JSON.stringify(ocrResult.lines.map(({ text, rect }) => ({ text, rect })))}`,
+        ocr: `${geminiNote}Texto crudo OCR: ${JSON.stringify(ocrResult.lines.map(({ text, rect }) => ({ text, rect })))}`,
       });
       if (!session.active) return;
 
@@ -234,6 +417,7 @@ export function useScreenTranslation(
         setText(recognized);
         setTranslatedLines([]);
         setStatus("Activa la traducción online para traducir el texto detectado.");
+          showNotice("Activa la traducción online para traducir el texto.");
         setIsTranslated(false);
         return;
       }
@@ -306,6 +490,7 @@ export function useScreenTranslation(
       }
 
       setTranslatedLines(resultLines);
+        showNotice("");
       setText(translatedText);
       setStatus("");
       setIsTranslated(resultLines.length > 0);
@@ -331,9 +516,12 @@ export function useScreenTranslation(
           setDetectedText(recognizedText);
         }
         setStatus(message);
+          showNotice("No se pudo traducir. Revisa tu conexión e inténtalo de nuevo.");
       }
     } finally {
       session.busy = false;
+      // Si ya no queda una re-traducción pendiente, el botón vuelve a su estado normal.
+      if (!qualityRequestRef.current) setRetranslating(false);
       if (session.active) {
         setBusy(false);
         if (session.rerunRequested) {
@@ -351,6 +539,8 @@ export function useScreenTranslation(
   useEffect(() => {
     const rescan = () => {
       lastSignatureRef.current = "";
+      geminiPageRef.current = null;
+      setPendingPage(false);
       translationCacheRef.current.clear();
       sourceLanguageCacheRef.current.clear();
       targetLanguageCacheRef.current.clear();
@@ -377,6 +567,13 @@ export function useScreenTranslation(
     setIsTranslated(false);
     setTranslatedLines([]);
     setImageSize({ width: 0, height: 0 });
+    setGeminiModel("");
+    setGeminiTier("");
+    qualityRequestRef.current = false;
+    geminiPageRef.current = null;
+    setPendingPage(false);
+    // Encender el interruptor cuenta como "pulsar traducir": la primera página se traduce ya.
+    manualRequestRef.current = on;
     setBusy(false);
     setDiagnostics([]);
     if (!on) {
@@ -403,6 +600,35 @@ export function useScreenTranslation(
     }
     void run();
   }, [run]);
+  // "Traducir página": traduce la página actual con Gemini Flash-Lite (una sola llamada).
+  const translatePage = useCallback(() => {
+    manualRequestRef.current = true;
+    lastSignatureRef.current = "";
+    const session = sessionRef.current;
+    if (session?.busy) {
+      session.rerunRequested = true;
+      return;
+    }
+    void run();
+  }, [run]);
+
+  // "Re-traducir": vuelve a enviar la página actual al modelo de calidad.
+  const retranslateHard = useCallback(() => {
+    const session = sessionRef.current;
+    if (!session?.active) {
+      setRetranslateError("Activa “Traducir manga” primero.");
+      return;
+    }
+    qualityRequestRef.current = true;
+    setRetranslating(true);
+    setRetranslateError("");
+    lastSignatureRef.current = "";
+    if (session?.busy) {
+      session.rerunRequested = true;
+      return;
+    }
+    void run();
+  }, [run]);
     const clearOverlays = useCallback(() => {
     lastSignatureRef.current = "";
     setTranslatedLines([]);
@@ -421,6 +647,7 @@ export function useScreenTranslation(
     detectedText,
     language,
     status,
+    notice,
     isTranslated,
     translatedLines,
     imageSize,
@@ -429,6 +656,14 @@ export function useScreenTranslation(
     needsDownload: false,
     toggle,
     translateNow,
+    retranslateHard,
+    translatePage,
+    pendingPage,
+    retranslating,
+    retranslateError,
+    geminiModel,
+    geminiTier,
     clearOverlays,
   };
 }
+

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent, KeyboardEvent } from "react";
 import { ArrowDownLeft, ArrowDownRight, ArrowUpLeft, ArrowUpRight, Check, Copy, Crosshair, Crop, Info, Languages, Maximize, Minimize, RectangleHorizontal, RectangleVertical, Square, X, ZoomIn, ZoomOut } from "lucide-react";
 import { toast } from "sonner";
@@ -39,7 +39,15 @@ function wrapText(text: string, fontSize: number, maxWidth: number): string[] {
   const words = text.split(/\s+/).filter(Boolean);
   const wrapped: string[] = [];
   let current = "";
-  for (const word of words) {
+  for (let word of words) {
+    // Si una palabra sola no cabe en el ancho, se parte en trozos.
+    while (measureTextWidth(word, fontSize) > maxWidth && word.length > 1) {
+      let cut = word.length - 1;
+      while (cut > 1 && measureTextWidth(`${word.slice(0, cut)}-`, fontSize) > maxWidth) cut -= 1;
+      if (current) { wrapped.push(current); current = ""; }
+      wrapped.push(`${word.slice(0, cut)}-`);
+      word = word.slice(cut);
+    }
     const test = current ? `${current} ${word}` : word;
     if (!current || measureTextWidth(test, fontSize) <= maxWidth) {
       current = test;
@@ -160,31 +168,182 @@ function isBlockLine(line: DesktopTranslatedLine): boolean {
   return (line as DesktopTranslatedLine & { block?: boolean }).block === true;
 }
 
-// Globo de manga: la traducción ocupa un recuadro centrado sobre el texto original,
-// más ancho que él (el español es más largo), y se cubre todo el texto original.
+// Globo de manga: la traducción se coloca centrada sobre el texto original y puede crecer,
+// pero SOLO dentro del espacio libre hasta los globos vecinos (no los pisa).
+type Box = { x: number; y: number; width: number; height: number };
+
+// Espacio libre alrededor de un globo, en las mismas unidades que `rect` (imagen original).
+// Se para a mitad de camino del globo vecino más cercano en cada dirección.
+function blockFreeArea(lines: DesktopTranslatedLine[], line: DesktopTranslatedLine, imageSize: { width: number; height: number }): Box {
+  const r = line.rect;
+  const reach = Math.max(r.width, r.height, 60);
+  let left = Math.max(0, r.x - reach * 0.5);
+  let right = Math.min(imageSize.width, r.x + r.width + reach * 0.5);
+  let top = Math.max(0, r.y - reach * 0.25);
+  let bottom = Math.min(imageSize.height, r.y + r.height + reach * 0.5);
+  for (const other of lines) {
+    if (other === line || !isBlockLine(other)) continue;
+    const o = other.rect;
+    const overlapsY = o.y < bottom && o.y + o.height > top;
+    const overlapsX = o.x < right && o.x + o.width > left;
+    if (overlapsY && o.x >= r.x + r.width) right = Math.min(right, (r.x + r.width + o.x) / 2);
+    if (overlapsY && o.x + o.width <= r.x) left = Math.max(left, (o.x + o.width + r.x) / 2);
+    if (overlapsX && o.y >= r.y + r.height) bottom = Math.min(bottom, (r.y + r.height + o.y) / 2);
+    if (overlapsX && o.y + o.height <= r.y) top = Math.max(top, (o.y + o.height + r.y) / 2);
+  }
+  left = Math.min(left, r.x);
+  top = Math.min(top, r.y);
+  right = Math.max(right, r.x + r.width);
+  bottom = Math.max(bottom, r.y + r.height);
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+// Tamaño aproximado de la letra original según cuántas letras hay y el espacio que ocupan.
+function estimateOriginalFontSize(text: string, rect: Box): number {
+  const chars = text.replace(/\s+/g, "").length;
+  if (chars === 0) return 20;
+  const isCJK = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/.test(text);
+  const cellArea = isCJK ? 1.25 : 0.75;
+  return Math.sqrt((rect.width * rect.height) / (chars * cellArea));
+}
+
+// ===== Borrador de letras originales =====
+// Pinta del color del fondo SOLO los píxeles de las letras originales (un poco engrosados).
+type EraseMask = { canvas: HTMLCanvasElement; url: string; box: Box };
+const eraseMaskCache = new WeakMap<DesktopTranslatedLine, EraseMask | null>();
+
+function parseRgb(color: string): [number, number, number] {
+  const values = color.match(/\d+(\.\d+)?/g)?.map(Number) ?? [];
+  return [values[0] ?? 255, values[1] ?? 255, values[2] ?? 255];
+}
+
+function buildEraseMask(
+  source: HTMLCanvasElement | null,
+  line: DesktopTranslatedLine,
+  imageSize: { width: number; height: number },
+  background: string,
+): EraseMask | null {
+  if (eraseMaskCache.has(line)) return eraseMaskCache.get(line) ?? null;
+  if (!source || imageSize.width <= 0 || imageSize.height <= 0) return null;
+  const context = source.getContext("2d");
+  if (!context) return null;
+  const scaleX = source.width / imageSize.width;
+  const scaleY = source.height / imageSize.height;
+  const pad = 4;
+  const x = Math.max(0, Math.floor(line.rect.x * scaleX) - pad);
+  const y = Math.max(0, Math.floor(line.rect.y * scaleY) - pad);
+  const width = Math.min(source.width - x, Math.ceil(line.rect.width * scaleX) + pad * 2);
+  const height = Math.min(source.height - y, Math.ceil(line.rect.height * scaleY) + pad * 2);
+  if (width <= 0 || height <= 0) return null;
+
+  const pixels = context.getImageData(x, y, width, height).data;
+  const [bgR, bgG, bgB] = parseRgb(background);
+  const total = width * height;
+
+  const ink = new Uint8Array(total);
+  for (let i = 0; i < total; i += 1) {
+    const diff = Math.abs((pixels[i * 4] ?? 0) - bgR)
+      + Math.abs((pixels[i * 4 + 1] ?? 0) - bgG)
+      + Math.abs((pixels[i * 4 + 2] ?? 0) - bgB);
+    if (diff > 90) ink[i] = 1;
+  }
+
+  const radius = 2;
+  const mask = new Uint8Array(total);
+  for (let py = 0; py < height; py += 1) {
+    for (let px = 0; px < width; px += 1) {
+      if (!ink[py * width + px]) continue;
+      for (let dy = -radius; dy <= radius; dy += 1) {
+        const ny = py + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -radius; dx <= radius; dx += 1) {
+          const nx = px + dx;
+          if (nx >= 0 && nx < width) mask[ny * width + nx] = 1;
+        }
+      }
+    }
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const output = canvas.getContext("2d");
+  if (!output) return null;
+  const image = output.createImageData(width, height);
+  for (let i = 0; i < total; i += 1) {
+    if (!mask[i]) continue;
+    image.data[i * 4] = bgR;
+    image.data[i * 4 + 1] = bgG;
+    image.data[i * 4 + 2] = bgB;
+    image.data[i * 4 + 3] = 255;
+  }
+  output.putImageData(image, 0, 0);
+
+  const result: EraseMask = {
+    canvas,
+    url: canvas.toDataURL(),
+    box: { x: x / scaleX, y: y / scaleY, width: width / scaleX, height: height / scaleY },
+  };
+  eraseMaskCache.set(line, result);
+  return result;
+}
+
 function fitBlockLabel(
   text: string,
-  rect: { x: number; y: number; width: number; height: number },
+  rect: Box,
   bounds: { width: number; height: number },
+   free?: Box,
+  originalText?: string,
 ) {
-  const padding = 6;
-  const areaWidth = Math.min(bounds.width, Math.max(rect.width * 1.4, 110));
-  const areaHeight = Math.max(rect.height, 48);
-  let size = 22;
+    const padding = 3;
+  // La traducción se queda dentro del recuadro del texto original (con un margen pequeño)
+  // para no tapar dibujos. Si no cabe, se reduce la letra en lugar de agrandar el globo.
+  const limit = free ?? { x: 0, y: 0, width: bounds.width, height: bounds.height };
+  const limitRight = limit.x + limit.width;
+  const limitBottom = limit.y + limit.height;
+  const growX = Math.max(rect.width * 0.12, 6);
+  const growY = Math.max(rect.height * 0.08, 4);
+  let left = Math.max(limit.x, rect.x - growX);
+  let right = Math.min(limitRight, rect.x + rect.width + growX);
+  const top = Math.max(limit.y, rect.y - growY);
+  const bottom = Math.min(limitBottom, rect.y + rect.height + growY);
+  // Texto japonés vertical: el recuadro es muy estrecho, así que se da un ancho mínimo centrado.
+  const minWidth = Math.min(70, limit.width);
+  if (right - left < minWidth) {
+    const center = rect.x + rect.width / 2;
+    left = Math.max(limit.x, Math.min(center - minWidth / 2, limitRight - minWidth));
+    right = left + minWidth;
+  }
+  const area = { x: left, y: top, width: right - left, height: bottom - top };
+  const areaWidth = area.width;
+  const areaHeight = area.height;
+  const fits = (size: number, list: string[]) => list.length * Math.round(size * 1.15) + padding * 2 <= areaHeight
+    && list.every((item) => measureTextWidth(item, size) + padding * 2 <= areaWidth);
+  
+    // Tamaño relativo a la letra original (1 = igual). Bájalo para letras más pequeñas.
+  const FONT_SCALE = 0.9;
+  const maxSize = originalText
+    ? Math.max(8, Math.min(20, Math.round(estimateOriginalFontSize(originalText, rect) * FONT_SCALE)))
+    : 20;
+  let size = maxSize;
   let lines = wrapText(text, size, areaWidth - padding * 2);
-  while (size > 10 && lines.length * Math.round(size * 1.2) + padding * 2 > areaHeight) {
+  while (size > 7 && !fits(size, lines)) {
     size -= 1;
     lines = wrapText(text, size, areaWidth - padding * 2);
   }
-  const lineStep = Math.round(size * 1.2);
-  const textWidth = Math.min(areaWidth, Math.ceil(Math.max(...lines.map((line) => measureTextWidth(line, size)))) + padding * 2);
+  const lineStep = Math.round(size * 1.15);
+  const textWidth = Math.min(areaWidth, Math.ceil(Math.max(...lines.map((item) => measureTextWidth(item, size)))) + padding * 2);
   const textHeight = lines.length * lineStep + padding * 2;
-  const textX = Math.max(0, Math.min(bounds.width - textWidth, rect.x + rect.width / 2 - textWidth / 2));
-  const textY = Math.max(0, Math.min(bounds.height - textHeight, rect.y + rect.height / 2 - textHeight / 2));
-  const coverLeft = Math.min(rect.x - 3, textX);
-  const coverTop = Math.min(rect.y - 3, textY);
-  const coverRight = Math.max(rect.x + rect.width + 3, textX + textWidth);
-  const coverBottom = Math.max(rect.y + rect.height + 3, textY + textHeight);
+  const minX = Math.max(0, area.x);
+  const maxX = Math.min(bounds.width, area.x + area.width) - textWidth;
+  const minY = Math.max(0, area.y);
+  const maxY = Math.min(bounds.height, area.y + area.height) - textHeight;
+  const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(Math.max(low, high), value));
+  const textX = clamp(rect.x + rect.width / 2 - textWidth / 2, minX, maxX);
+  const textY = clamp(rect.y + rect.height / 2 - textHeight / 2, minY, maxY);
+  const coverLeft = Math.min(rect.x - 4, textX);
+  const coverTop = Math.min(rect.y - 4, textY);
+  const coverRight = Math.max(rect.x + rect.width + 4, textX + textWidth);
+  const coverBottom = Math.max(rect.y + rect.height + 4, textY + textHeight);
   return {
     fontSize: size,
     lineStep,
@@ -193,6 +352,10 @@ function fitBlockLabel(
     text: { x: textX, y: textY, width: textWidth, height: textHeight },
     cover: { x: coverLeft, y: coverTop, width: coverRight - coverLeft, height: coverBottom - coverTop },
   };
+}
+
+function scaleBox(box: Box, scaleX: number, scaleY: number): Box {
+  return { x: box.x * scaleX, y: box.y * scaleY, width: box.width * scaleX, height: box.height * scaleY };
 }
 function drawRecordingTranslations(
   context: CanvasRenderingContext2D,
@@ -210,12 +373,31 @@ function drawRecordingTranslations(
     if (width <= 0 || height <= 0) continue;
 
     if (isBlockLine(line)) {
-      const block = fitBlockLabel(line.translatedText, { x, y, width, height }, { width: canvas.width, height: canvas.height });
+      const scaleX = canvas.width / imageSize.width;
+      const scaleY = canvas.height / imageSize.height;
+      const free = scaleBox(blockFreeArea(lines, line, imageSize), scaleX, scaleY);
+      const block = fitBlockLabel(line.translatedText, { x, y, width, height }, { width: canvas.width, height: canvas.height }, free, line.text);
       const blockColors = samplePatchColors(cleanCanvas, line.rect, imageSize);
-      context.fillStyle = blockColors.backgroundColor;
-      context.fillRect(block.cover.x, block.cover.y, block.cover.width, block.cover.height);
-      context.fillStyle = blockColors.color;
+      // 1) Borra las letras originales.
+      const erase = buildEraseMask(cleanCanvas, line, imageSize, blockColors.backgroundColor);
+      if (erase) {
+        const sx = canvas.width / imageSize.width;
+        const sy = canvas.height / imageSize.height;
+        context.drawImage(erase.canvas, erase.box.x * sx, erase.box.y * sy, erase.box.width * sx, erase.box.height * sy);
+      }
+      // 2) Fondo con la forma del texto: un rectángulo redondeado por renglón.
       context.font = `600 ${block.fontSize}px "Segoe UI", sans-serif`;
+      context.fillStyle = blockColors.backgroundColor;
+      block.lines.forEach((text, index) => {
+        const rowWidth = context.measureText(text).width + 8;
+        const rowX = block.text.x + block.text.width / 2 - rowWidth / 2;
+        const rowY = block.text.y + block.padding + block.lineStep * index;
+        context.beginPath();
+        context.roundRect(rowX, rowY, rowWidth, block.lineStep, 6);
+        context.fill();
+      });
+      // 3) Texto traducido.
+      context.fillStyle = blockColors.color;
       context.textBaseline = "middle";
       context.textAlign = "center";
       block.lines.forEach((text, index) => {
@@ -293,20 +475,97 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
   const [diagnosticsVisible, setDiagnosticsVisible] = useState(false);
   const [desktopPanelTop, setDesktopPanelTop] = useState<number | null>(null);
   const [liveCaptureStatus, setLiveCaptureStatus] = useState("Iniciando visor en vivo…");
-  const showDesktopTranslationPanel = !desktopMode
-    || !translation.enabled
-    || translation.translatedLines.length === 0;
+    // En escritorio el panel ya no se muestra; mientras traduce aparece solo un círculo de carga.
+  const showDesktopTranslationPanel = !desktopMode;
   const update = (next: CropRect) => { cropRef.current = next; setRect(next); };
   useEffect(() => { setCopied(false); }, [translation.text]);
 
-  useEffect(() => {
+   useEffect(() => {
     const bridge = window.desktopBridge;
     if (!desktopMode || !bridge) return;
     return bridge.onWindowInteraction((moving) => {
-      if (!moving) translation.translateNow();
+      // Con una captura congelada la imagen no cambia: no hace falta volver a escanear.
+      if (!moving && !frozenImageUrl) translation.translateNow();
     });
-  }, [desktopMode, translation.translateNow]);
+  }, [desktopMode, translation.translateNow, frozenImageUrl]);
 
+  // Modo manga con Gemini: informa a Recorder del estado de la página
+  // y escucha los botones "Traducir página" y "Re-traducir".
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("seelens:gemini-state", {
+      detail: {
+        model: translation.geminiModel,
+        tier: translation.geminiTier,
+        pending: translation.pendingPage,
+        retranslating: translation.retranslating,
+        error: translation.retranslateError,
+      },
+    }));
+  }, [translation.geminiModel, translation.geminiTier, translation.pendingPage, translation.retranslating, translation.retranslateError]);
+
+  useEffect(() => {
+    const retranslate = () => translation.retranslateHard();
+    window.addEventListener("seelens:retranslate-hd", retranslate);
+    return () => window.removeEventListener("seelens:retranslate-hd", retranslate);
+  }, [translation.retranslateHard]);
+
+  useEffect(() => {
+    const translatePage = () => translation.translatePage();
+    window.addEventListener("seelens:translate-page", translatePage);
+    return () => window.removeEventListener("seelens:translate-page", translatePage);
+  }, [translation.translatePage]);   
+  
+  // Guardar JPG: la imagen congelada + las traducciones tal como se ven en pantalla.
+  useEffect(() => {
+    const saveJpg = async () => {
+      const fail = () => window.dispatchEvent(new CustomEvent("seelens:jpg-saved", { detail: { ok: false } }));
+      const source = canvasRef.current;
+      if (!source || source.width < 2 || source.height < 2) { fail(); return; }
+      const output = document.createElement("canvas");
+      output.width = source.width;
+      output.height = source.height;
+      const context = output.getContext("2d");
+      if (!context) { fail(); return; }
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, output.width, output.height);
+      context.drawImage(source, 0, 0, output.width, output.height);
+      if (translation.enabled && translation.translatedLines.length > 0) {
+        drawRecordingTranslations(context, output, source, translation.translatedLines, translation.imageSize);
+      }
+
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const fileName = `SeeLens-captura-${stamp}`;
+      const dataUrl = output.toDataURL("image/jpeg", 0.95);
+
+      const bridge = window.desktopBridge as { saveJpg?: (url: string, name: string) => Promise<boolean> } | undefined;
+      if (bridge?.saveJpg) {
+        try {
+          const saved = await bridge.saveJpg(dataUrl, fileName);
+          if (saved) {
+            window.dispatchEvent(new CustomEvent("seelens:jpg-saved", { detail: { ok: true } }));
+          }
+          // Si saved es false (Cancelado), no dispara nada y el botón "Guardar JPG" sigue disponible
+        } catch {
+          fail();
+        }
+        return;
+      }
+
+      // Respaldo para modo navegador web
+      const link = document.createElement("a");
+      link.download = `${fileName}.jpg`;
+      link.href = dataUrl;
+      link.click();
+      window.dispatchEvent(new CustomEvent("seelens:jpg-saved", { detail: { ok: true } }));
+    };
+
+    const handler = () => { void saveJpg(); };
+    window.addEventListener("seelens:save-jpg", handler);
+    return () => window.removeEventListener("seelens:save-jpg", handler);
+  }, [translation.enabled, translation.translatedLines, translation.imageSize]);
+
+  
+  
   useEffect(() => {
     if (desktopMode && desktopTranslationEnabled !== undefined && translation.enabled !== desktopTranslationEnabled) {
       translation.toggle(desktopTranslationEnabled);
@@ -688,15 +947,35 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
             const lineLeft = imageWidth > 0 ? line.rect.x / imageWidth * boxWidth : 0;
             const lineTop = imageHeight > 0 ? line.rect.y / imageHeight * boxHeight : 0;
             const patchColors = samplePatchColors(canvasRef.current, line.rect, translation.imageSize);
-                        if (isBlockLine(line)) {
+              if (isBlockLine(line)) {
               const block = fitBlockLabel(
                 line.translatedText,
                 { x: lineLeft, y: lineTop, width: lineWidth, height: pixelHeight },
                 { width: boxWidth, height: boxHeight },
-              );
+                imageWidth > 0 && imageHeight > 0
+                  ? scaleBox(blockFreeArea(translation.translatedLines, line, translation.imageSize), boxWidth / imageWidth, boxHeight / imageHeight)
+                  : undefined,
+                   line.text,
+                  );
+              const erase = buildEraseMask(canvasRef.current, line, translation.imageSize, patchColors.backgroundColor);
               return (
+                <Fragment key={`${Math.round(lineLeft)}-${Math.round(lineTop)}-${index}`}>
+                  {erase && (
+                    <img
+                      src={erase.url}
+                      alt=""
+                      aria-hidden="true"
+                      style={{
+                        position: "absolute",
+                        left: `${erase.box.x / imageWidth * boxWidth}px`,
+                        top: `${erase.box.y / imageHeight * boxHeight}px`,
+                        width: `${erase.box.width / imageWidth * boxWidth}px`,
+                        height: `${erase.box.height / imageHeight * boxHeight}px`,
+                        pointerEvents: "none",
+                      }}
+                    />
+                  )}
                 <span
-                  key={`${Math.round(lineLeft)}-${Math.round(lineTop)}-${index}`}
                   className="desktop-translation-line"
                   role="listitem"
                   aria-label={`Traducción: ${line.translatedText}`}
@@ -708,9 +987,10 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
                     width: `${block.cover.width}px`,
                     height: `${block.cover.height}px`,
                     padding: 0,
-                    borderRadius: "4px",
+                    borderRadius: "12px",
+                    boxShadow: "none",
                     overflow: "visible",
-                    backgroundColor: patchColors.backgroundColor,
+                    backgroundColor: "transparent",
                     color: patchColors.color,
                   }}
                 >
@@ -727,9 +1007,25 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
                       lineHeight: `${block.lineStep}px`,
                     }}
                   >
-                    {block.lines.join("\n")}
+                    {block.lines.map((text, lineIndex) => (
+                      <span
+                        key={lineIndex}
+                        style={{
+                          display: "block",
+                          width: "fit-content",
+                          margin: "0 auto",
+                          padding: "0 4px",
+                          borderRadius: "6px",
+                          backgroundColor: patchColors.backgroundColor,
+                          boxShadow: `0 0 3px 2px ${patchColors.backgroundColor}`,
+                        }}
+                      >
+                        {text}
+                      </span>
+                    ))}
                   </span>
                 </span>
+                </Fragment>
               );
             }
 
@@ -818,6 +1114,23 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
         </div>
       )}
       {desktopMode && liveCaptureStatus && <p className="desktop-live-status">{liveCaptureStatus}</p>}
+      {desktopMode && translation.enabled && translation.busy && translation.translatedLines.length === 0 && (
+        <div
+          role="status"
+          aria-label={translation.status || "Traduciendo…"}
+          className="pointer-events-none fixed bottom-4 right-4 z-40"
+        >
+          <div className="size-6 animate-spin rounded-full border-2 border-white/30 border-t-amber-400 drop-shadow" />
+        </div>
+      )}
+      {desktopMode && translation.enabled && translation.notice && (
+        <div
+          role="alert"
+          className="pointer-events-none fixed bottom-4 left-1/2 z-40 max-w-[80%] -translate-x-1/2 rounded-full bg-black/75 px-3 py-1.5 text-center text-xs text-white shadow"
+        >
+          {translation.notice}
+        </div>
+      )}
       {translation.enabled && showDesktopTranslationPanel && (
         <div
           ref={desktopMode ? translationPanelRef : undefined}
@@ -865,7 +1178,7 @@ export function AreaSelector({ stream, quality, onReady, expanded, onToggleExpan
             </div>
           )}
           {translation.needsDownload && (
-            <Button type="button" size="sm" className="mt-3" onClick={translation.translateNow}>Traducir ahora</Button>
+            <Button type="button" size="sm" className="mt-3" onClick={translation.translatePage}>Traducir ahora</Button>
           )}
           {desktopMode && (
             <div className="mt-3 border-t border-border/70 pt-2 text-right">

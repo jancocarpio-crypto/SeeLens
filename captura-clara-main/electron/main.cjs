@@ -5,12 +5,119 @@ const { randomUUID } = require("node:crypto");
 const { once } = require("node:events");
 const { execFile } = require("node:child_process");
 const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, safeStorage, screen, session, shell } = require("electron");
+const geminiManga = require("./gemini-manga.cjs");
+const { registerGeminiKeyWindow } = require("./gemini-key-window.cjs");
+const { registerAzureKeyWindow } = require("./azure-key-window.cjs");
 
 let mainWindow;
 let translationEnabled = true;
+
+// ===== Inicio: Detector de scroll para apagar traducción =====
+let wheelHookProcess = null;
+
+function startGlobalWheelListener(win) {
+  if (process.platform !== "win32" || wheelHookProcess || !win || win.isDestroyed()) return;
+
+  const psScript = `
+$code = @"
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public class MouseWheelHook {
+    private const int WH_MOUSE_LL = 14;
+    private const int WM_MOUSEWHEEL = 0x020A;
+    private const int WM_MOUSEHWHEEL = 0x020E;
+    private static LowLevelMouseProc _proc = HookCallback;
+    private static IntPtr _hookID = IntPtr.Zero;
+
+    public static void Start() {
+        _hookID = SetHook(_proc);
+        Application.Run();
+        UnhookWindowsHookEx(_hookID);
+    }
+
+    private static IntPtr SetHook(LowLevelMouseProc proc) {
+        using (Process curProcess = Process.GetCurrentProcess())
+        using (ProcessModule curModule = curProcess.MainModule) {
+            return SetWindowsHookEx(WH_MOUSE_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
+        }
+    }
+
+    private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
+        if (nCode >= 0 && (wParam == (IntPtr)WM_MOUSEWHEEL || wParam == (IntPtr)WM_MOUSEHWHEEL)) {
+            Console.WriteLine("WHEEL");
+            Console.Out.Flush();
+        }
+        return CallNextHookEx(_hookID, nCode, wParam, lParam);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string lpModuleName);
+}
+"@
+Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms
+[MouseWheelHook]::Start()
+`;
+
+  wheelHookProcess = execFile(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", psScript],
+    { windowsHide: true }
+  );
+
+  wheelHookProcess.stdout?.on("data", (chunk) => {
+    if (String(chunk).includes("WHEEL") && translationEnabled && win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send("desktop:window-interaction", true);
+    }
+  });
+
+  wheelHookProcess.on("exit", () => {
+    wheelHookProcess = null;
+  });
+}
+
+function stopGlobalWheelListener() {
+  if (wheelHookProcess) {
+    wheelHookProcess.kill();
+    wheelHookProcess = null;
+  }
+}
+// ===== Fin: Detector de scroll =====
+
+
 let translationPanelBounds;
 let translationMode = "auto";
 let mangaLanguage = null;
+let mangaTargetLanguage = "es"; // idioma al que se traduce en modo manga
+const MANGA_LANGUAGE_PAIRS = {
+  "ja-es": { source: "ja", target: "es" },
+  "en-es": { source: "en", target: "es" },
+  "ja-en": { source: "ja", target: "en" },
+  ja: { source: "ja", target: "es" }, // valores antiguos
+  en: { source: "en", target: "es" },
+};
+// Fuera del modo manga siempre se traduce al español.
+function currentTargetLanguage() {
+  return mangaLanguage ? mangaTargetLanguage : "es";
+}
+// Las traducciones al español conservan la clave antigua (no se pierde tu caché).
+function translationCacheKey(line, target = currentTargetLanguage()) {
+  return target === "es" ? line : `${target}::${line}`;
+}
 let googleTranslateCooldownUntil = 0;
 let offlineCacheDir;
 const googleTranslateCooldownMs = 2 * 60 * 1000;
@@ -94,7 +201,7 @@ async function requestGoogleTranslationBatchRaw(lines) {
   return parts.map((translatedText) => ({
     translatedText,
     sourceLanguage: result.sourceLanguage,
-    targetLanguage: "es",
+    targetLanguage: result.targetLanguage,
   }));
 }
 const translationDiskCacheLimit = 5000;
@@ -139,7 +246,7 @@ function saveTranslationDiskCacheSoon() {
 
 async function requestGoogleTranslationBatch(lines) {
   const cache = loadTranslationDiskCache();
-  const results = lines.map((line) => cache.get(line) ?? null);
+  const results = lines.map((line) => cache.get(translationCacheKey(line)) ?? null);
   const missing = results.flatMap((result, index) => (result ? [] : [index]));
   if (missing.length === 0) return results;
   const fresh = await requestGoogleTranslationBatchRaw(missing.map((index) => lines[index]));
@@ -148,11 +255,12 @@ async function requestGoogleTranslationBatch(lines) {
     const line = lines[originalIndex];
     results[originalIndex] = fresh[position];
     if (isCacheableLine(line)) {
-      cache.delete(line);
-      cache.set(line, {
+      const key = translationCacheKey(line);
+      cache.delete(key);
+      cache.set(key, {
         translatedText: fresh[position].translatedText,
         sourceLanguage: fresh[position].sourceLanguage,
-        targetLanguage: "es",
+        targetLanguage: fresh[position].targetLanguage,
       });
     }
   });
@@ -449,34 +557,227 @@ function discardRecordingSaves(sender) {
     save.stream.destroy();
   }
 }
-// Quita símbolos sueltos que el OCR añade al principio o al final del texto del globo.
+// ===== Modo manga (mejorado) =====
+const CJK_CHAR = "\\u3040-\\u30FF\\u3400-\\u9FFF\\uFF66-\\uFF9F";
+const CJK_RE = new RegExp(`[${CJK_CHAR}]`);
+const LATIN_LETTER = "A-Za-zÀ-ÖØ-öø-ÿ";
+
+// Une las líneas de un globo. En idiomas con espacios, si una línea termina en guion
+// ("ALGO-" + "NUEVO") se une la palabra partida; si termina en "--" o "—" se deja como pausa.
+function joinMangaText(parts, joiner) {
+  if (joiner === "") return parts.join("");
+  return parts.reduce((text, part) => {
+    if (!text) return part;
+    if (new RegExp(`[${LATIN_LETTER}]-$`).test(text) && !/--$/.test(text) && new RegExp(`^[${LATIN_LETTER}]`).test(part)) {
+      return text.slice(0, -1) + part;
+    }
+    return text + joiner + part;
+  }, "");
+}
+
+// Corrige errores típicos del OCR de Windows en japonés.
+function normalizeJapanese(text) {
+  return text
+    .normalize("NFKC") // katakana de media anchura y signos de ancho completo → forma estándar
+    .replace(new RegExp(`(?<=[${CJK_CHAR}])\\s+(?=[${CJK_CHAR}])`, "gu"), "") // el OCR mete espacios entre caracteres
+    .replace(/\s+/g, "")
+    // "一" solo es la raya larga después de katakana, o al final después de hiragana. En otro caso es el número uno ("一番", "一緒").
+    .replace(/(?<=[\u30A1-\u30FA])一/gu, "ー")
+    .replace(/(?<=[\u3041-\u309F])一(?=$|[!?。、…」』）)])/gu, "ー")
+    .replace(/(?<=[\u3041-\u30FF])[\-－‐―─]/gu, "ー")
+    // En texto vertical la raya larga se lee a veces como "|" o "l".
+    .replace(/(?<=[\u3041-\u30FF])[|｜lI]/gu, "ー")
+    .replace(/[・.]{2,}|。{2,}|‥+/g, "…")
+    .replace(/…{2,}/g, "…")
+    .replace(/[!！]+/g, "!").replace(/[?？]+/g, "?")
+    .replace(/!\?|\?!/g, "?!");
+}
+
+// Texto en mayúsculas (típico de los globos en inglés) → frase normal. Los traductores
+// tratan "I CAN'T BELIEVE IT" como siglas y traducen mucho peor que "I can't believe it".
+function sentenceCaseEnglish(text) {
+  const letters = text.replace(/[^A-Za-z]/g, "");
+  if (letters.length < 3) return text;
+  const upper = letters.replace(/[^A-Z]/g, "").length;
+  if (upper / letters.length < 0.7) return text;
+  let result = text.toLowerCase();
+  result = result.replace(/(^|[.!?…]\s+|["“(]\s*)([a-z])/g, (_, before, letter) => before + letter.toUpperCase());
+  result = result.replace(/\bi\b/g, "I").replace(/\bi'(m|ll|ve|d)\b/g, (_, rest) => `I'${rest}`);
+  return result;
+}
+
+function normalizeEnglish(text) {
+  let result = text
+    .normalize("NFKC")
+    .replace(/[‘’`´]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/\s+/g, " ")
+    .replace(/\s+([,.!?…])/g, "$1")
+    .replace(/\.{3,}|…+/g, "…")
+    .replace(/([!?]){2,}/g, (match) => (match.includes("?") && match.includes("!") ? "?!" : match[0]))
+    // Errores típicos del OCR en letra de cómic: "0" por "O" y "1" por "I" dentro de palabras.
+    .replace(/(?<![0-9])(0+)(?![0-9])/g, (match, zeros, offset, whole) => {
+      const before = whole[offset - 1] ?? "";
+      const after = whole[offset + match.length] ?? "";
+      return /[A-Za-z]/.test(before) || /[A-Za-z]/.test(after) ? "O".repeat(zeros.length) : match;
+    })
+    .replace(/\b1(?!(?:st|nd|rd|th)\b)(?=[A-Za-z])|(?<=[A-Za-z])1\b/gi, "I")
+    .replace(/\b1\b(?=\s+[A-Za-z])/g, "I")
+    .replace(/(?<=\s|^)l(?=\s|')/g, "I");
+    // Une honoríficos partidos por el salto de línea: "Kii- chan" → "Kii-chan".
+  result = result.replace(/\b([A-Za-z]+)-\s+(chan|kun|san|sama|senpai|sensei|nee|nii)\b/gi, "$1-$2");
+  result = fixOcrWords(result);
+  result = sentenceCaseEnglish(result);
+  return result.trim();
+}
+
+// Quita símbolos sueltos que el OCR añade al principio o al final y normaliza el texto del globo.
 function cleanMangaText(text, language) {
   if (language === "ja" || language === "zh") {
-    return text
-      .replace(/^[^\u3040-\u30FF\u3400-\u9FFF「『（]+/u, "")
-      .replace(/[^\u3040-\u30FF\u3400-\u9FFF！？!?。、」』）…ー]+$/u, "")
+    return normalizeJapanese(text)
+      .replace(new RegExp(`^[^${CJK_CHAR}「『（(]+`, "u"), "")
+      .replace(new RegExp(`[^${CJK_CHAR}!?。、」』）)…ー]+$`, "u"), "")
       .trim();
   }
-  return text.trim();
+  return normalizeEnglish(text)
+    .replace(/^[^A-Za-z0-9"'(¿¡…]+/, "")
+    .replace(/[^A-Za-z0-9"').!?…]+$/, "")
+    .trim();
 }
+// Inglés: los globos siempre son renglones horizontales. Se agrupa por altura de letra,
+// separación vertical y centrado, sin la lógica de columnas verticales del japonés.
+function groupEnglishBubbles(items) {
+  const overlap = (a1, a2, b1, b2) => Math.max(0, Math.min(a2, b2) - Math.max(a1, b1));
+  const gap = (a1, a2, b1, b2) => Math.max(0, Math.max(a1, b1) - Math.min(a2, b2));
+  const near = (A, B) => {
+    const a = A.rect, b = B.rect;
+    const h = Math.min(a.height, b.height);
+    if (h < 0.6 * Math.max(a.height, b.height)) return false; // otro tamaño de letra = otro bloque
+    const gapY = gap(a.y, a.y + a.height, b.y, b.y + b.height);
+    const gapX = gap(a.x, a.x + a.width, b.x, b.x + b.width);
+    const overlapX = overlap(a.x, a.x + a.width, b.x, b.x + b.width);
+    const overlapY = overlap(a.y, a.y + a.height, b.y, b.y + b.height);
+    const centered = Math.abs((a.x + a.width / 2) - (b.x + b.width / 2)) <= 0.6 * Math.max(a.width, b.width);
+    const leftAligned = Math.abs(a.x - b.x) <= 1.5 * h;
+    // Renglón siguiente del mismo globo (centrado o alineado a la izquierda).
+    if (gapY <= 1.3 * h && (overlapX > 0 || centered) && (centered || leftAligned)) return true;
+    // Trozo del mismo renglón que el OCR partió en dos.
+    return overlapY >= 0.5 * h && gapX <= 1.2 * h;
+  };
+  const parent = items.map((_, i) => i);
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  for (let i = 0; i < items.length; i += 1)
+    for (let j = i + 1; j < items.length; j += 1)
+      if (near(items[i], items[j])) parent[find(j)] = find(i);
+  const groups = new Map();
+  items.forEach((item, i) => { const r = find(i); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(item); });
+  return [...groups.values()].map((members) => {
+    const rows = [];
+    for (const m of [...members].sort((a, b) => (a.rect.y + a.rect.height / 2) - (b.rect.y + b.rect.height / 2))) {
+      const mid = m.rect.y + m.rect.height / 2;
+      const row = rows.find((r) => Math.abs(r.mid - mid) <= 0.5 * Math.min(r.h, m.rect.height));
+      if (row) row.items.push(m); else rows.push({ mid, h: m.rect.height, items: [m] });
+    }
+    const ordered = rows.flatMap((r) => r.items.sort((a, b) => a.rect.x - b.rect.x));
+    const left = Math.min(...ordered.map((m) => m.rect.x));
+    const top = Math.min(...ordered.map((m) => m.rect.y));
+    const right = Math.max(...ordered.map((m) => m.rect.x + m.rect.width));
+    const bottom = Math.max(...ordered.map((m) => m.rect.y + m.rect.height));
+    return {
+      text: cleanMangaText(joinMangaText(ordered.map((m) => m.text), " "), "en"),
+      rect: { x: left, y: top, width: right - left, height: bottom - top },
+      block: true,
+    };
+  }).filter((block) => looksLikeEnglish(block.text));
+}
+
+// Palabras frecuentes en diálogos de manga/manhwa. Si el OCR lee una palabra que no está
+// aquí, se prueban las letras que la fuente de cómic confunde (G↔C/E, R↔P...).
+const COMMON_EN = new Set(`a about after again all alone already also always am an and any anyone anything are around as ask at away back bad be because been before being believe best better big bit body boss both boy but by call came can can't care chance come condition could crazy damn day dead did didn't die do does doesn't don't done down each end ended enough even ever every everyone eye face fact fall far fast feel few fight fighting find fine first for forget friend from fuck fucking get girl give go god going gone gonna good got gotta great gross guess guy guys had hand happen happened hard has have he head hear heard hell help her here hey him his hit hold home how huh hurt i if in is isn't it it's just keep kid kill kind know last later leave left let life like little live long look looks lose lot love made make man many matter may maybe me mean mind more most move much must my myself name need never new next nice no noon not nothing now of off oh ok okay old on once one only or other our out over own people place please power pretty probably put quite real really right said same saw say school see seem seen she should shut since so some someone something sorry still stop strong stupid such sure take talk tell than thank thanks that that's the their them then there these they thing think this those though thought through time to today today's together told too took true try trying turn two up us very wait want was way we well were what what's when where which while who whole why will win with won't word work would wrong yeah yes yet you you're your yourself class student teacher fight punch strength`.split(" "));
+const OCR_CONFUSIONS = { C: "G", G: "CE", E: "G", P: "R", R: "P", "5": "S", S: "5", "8": "B", B: "8", O: "D", D: "O", U: "V", V: "U", H: "N", N: "H", L: "I", I: "L" };
+
+function fixOcrWord(word) {
+  const lower = word.toLowerCase();
+  if (word.length < 2 || COMMON_EN.has(lower)) return word;
+  const upper = word.toUpperCase();
+  let candidates = [upper];
+  for (let round = 0; round < 2; round += 1) {
+    const next = [];
+    for (const candidate of candidates) {
+      for (let i = 0; i < candidate.length; i += 1) {
+        for (const replacement of OCR_CONFUSIONS[candidate[i]] ?? "") {
+          const changed = candidate.slice(0, i) + replacement + candidate.slice(i + 1);
+          if (COMMON_EN.has(changed.toLowerCase())) return word === upper ? changed : changed.toLowerCase();
+          next.push(changed);
+        }
+      }
+    }
+    candidates = next;
+  }
+  return word;
+}
+
+function fixOcrWords(text) {
+  return text.replace(/[A-Za-z0-9']+/g, (token) => (/[A-Za-z]/.test(token) ? fixOcrWord(token) : token));
+}
+
+// Descarta lecturas basura del OCR ("NIO%A", "tvi5"): se deja el original sin tapar.
+function looksLikeEnglish(text) {
+  if (!/[A-Za-z]{2,}/.test(text)) return false;
+  if (/[%#@$^*_=<>{}\[\]|\\~]/.test(text)) return false;
+  const words = text.match(/[A-Za-z0-9']+/g) ?? [];
+  if (words.some((w) => /[A-Za-z]/.test(w) && /[0-9]/.test(w))) return false;
+  const letters = (text.match(/[A-Za-z]/g) ?? []).length;
+  if (letters / text.replace(/\s/g, "").length < 0.7) return false;
+  const known = words.filter((w) => COMMON_EN.has(w.toLowerCase().replace(/'s$/, ""))).length;
+  if (known === 0 && letters < 6) return false;
+  return true;
+}
+
+
+
 // Modo manga: junta las líneas del OCR que pertenecen al mismo globo de diálogo.
 // Columnas verticales (japonés/chino): se leen de derecha a izquierda y de arriba abajo.
 function groupMangaLines(lines, language) {
-  const scripts = {
-    ja: /[\u3040-\u30FF\u3400-\u9FFF]/,
-    zh: /[\u3400-\u9FFF]/,
-    ko: /[\uAC00-\uD7AF]/,
-    en: /[A-Za-z]/,
-  };
+  const scripts = { ja: CJK_RE, zh: CJK_RE, en: /[A-Za-z]/ };
+  const script = scripts[language] ?? /\S/;
   const joiner = language === "ja" || language === "zh" ? "" : " ";
   const items = (Array.isArray(lines) ? lines : [])
-    .filter((line) => line && line.rect && typeof line.text === "string" && scripts[language].test(line.text))
-    .map((line) => ({ text: line.text.trim(), rect: { ...line.rect } }));
+    .filter((line) => line && line.rect && typeof line.text === "string" && script.test(line.text))
+    .map((line) => ({ text: line.text.trim(), rect: { ...line.rect } }))
+    .filter((line) => line.rect.width > 0 && line.rect.height > 0);
+      if (language === "en") return groupEnglishBubbles(items);
+  const isTall0 = (rect) => rect.height >= rect.width * 1.5;
+  const isWide0 = (rect) => rect.width >= rect.height * 1.5;
+  const glyph = (rect) => (isTall0(rect) ? rect.width : isWide0(rect) ? rect.height : Math.min(rect.width, rect.height));
+  // Furigana: letra pequeña (hiragana) pegada encima (horizontal) o a la derecha (vertical) de
+  // kanji más grandes. Si se mezcla con el diálogo, el traductor recibe basura ("Hattle", "irod").
+  if (language === "ja" || language === "zh") {
+    const isRuby = (item) => {
+      if (!/^[\u3041-\u309Fー]+$/.test(item.text.replace(/\s+/g, ""))) return false;
+      const size = glyph(item.rect);
+      return items.some((other) => {
+        if (other === item) return false;
+        const big = glyph(other.rect);
+        if (size > big * 0.6) return false;
+        const a = item.rect;
+        const b = other.rect;
+        const above = a.y + a.height <= b.y + big * 0.3 && b.y - (a.y + a.height) <= big * 0.6
+          && a.x + a.width > b.x && a.x < b.x + b.width;
+        const right = a.x >= b.x + b.width - big * 0.3 && a.x - (b.x + b.width) <= big * 0.6
+          && a.y + a.height > b.y && a.y < b.y + b.height;
+        return above || right;
+      });
+    };
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      if (isRuby(items[index])) items.splice(index, 1);
+    }
+  }
   const isTall = (rect) => rect.height >= rect.width * 1.5;
   const isWide = (rect) => rect.width >= rect.height * 1.5;
   const overlap = (startA, endA, startB, endB) => Math.max(0, Math.min(endA, endB) - Math.max(startA, startB));
   const gap = (startA, endA, startB, endB) => Math.max(0, Math.max(startA, startB) - Math.min(endA, endB));
-    const near = (first, second) => {
+  const nearShape = (first, second) => {
     const a = first.rect;
     const b = second.rect;
     const gapX = gap(a.x, a.x + a.width, b.x, b.x + b.width);
@@ -485,17 +786,31 @@ function groupMangaLines(lines, language) {
     const overlapY = overlap(a.y, a.y + a.height, b.y, b.y + b.height);
     if (isTall(a) && isTall(b)) {
       const width = Math.min(a.width, b.width);
-      return (gapX <= 0.9 * width && overlapY >= 0.25 * Math.min(a.height, b.height))
-        || (gapY <= 1.2 * width && overlapX >= 0.5 * width);
+      // Columnas vecinas del mismo globo: casi pegadas y empezando a una altura parecida.
+      const sameStart = Math.abs(a.y - b.y) <= 2.5 * width || overlapY >= 0.5 * Math.min(a.height, b.height);
+      return (gapX <= 0.8 * width && overlapY >= 0.25 * Math.min(a.height, b.height) && sameStart)
+        || (gapY <= 1.0 * width && overlapX >= 0.5 * width);
     }
     if (isWide(a) && isWide(b)) {
       const height = Math.min(a.height, b.height);
-      return (gapY <= 0.9 * height && overlapX >= 0.25 * Math.min(a.width, b.width))
-        || (gapX <= 1.2 * height && overlapY >= 0.5 * height);
+      // Renglones vecinos: poca separación vertical y centrados de forma parecida (globos redondos).
+      const centerA = a.x + a.width / 2;
+      const centerB = b.x + b.width / 2;
+      const centered = Math.abs(centerA - centerB) <= 0.6 * Math.max(a.width, b.width);
+      return (gapY <= 0.8 * height && overlapX >= 0.2 * Math.min(a.width, b.width) && centered)
+        || (gapX <= 1.0 * height && overlapY >= 0.5 * height);
     }
     // Un carácter suelto (cuadrado) junto a una columna o a una línea.
     const size = Math.min(a.width, a.height, b.width, b.height);
     return (gapX <= 0.9 * size && overlapY >= 0.25 * size) || (gapY <= 0.9 * size && overlapX >= 0.25 * size);
+  };
+  // Solo se unen piezas del mismo tamaño de letra: así los dibujos o efectos de sonido
+  // que el OCR lee como texto no se mezclan con el diálogo.
+  const charSize = (rect) => (isTall(rect) ? rect.width : isWide(rect) ? rect.height : Math.min(rect.width, rect.height));
+  const near = (first, second) => {
+    const sizeA = charSize(first.rect);
+    const sizeB = charSize(second.rect);
+    return Math.min(sizeA, sizeB) >= 0.5 * Math.max(sizeA, sizeB) && nearShape(first, second);
   };
   const parent = items.map((_, index) => index);
   const find = (index) => {
@@ -516,8 +831,9 @@ function groupMangaLines(lines, language) {
     if (!groups.has(root)) groups.set(root, []);
     groups.get(root).push(item);
   });
-  return [...groups.values()].map((members) => {
-    const vertical = members.filter((member) => isTall(member.rect)).length * 2 >= members.length;
+  const blocks = [...groups.values()].map((members) => {
+    const vertical = (language === "ja" || language === "zh")
+      && members.filter((member) => isTall(member.rect)).length * 2 >= members.length;
     let ordered;
     if (vertical) {
       const byColumn = [...members].sort((a, b) => (b.rect.x + b.rect.width / 2) - (a.rect.x + a.rect.width / 2));
@@ -528,20 +844,45 @@ function groupMangaLines(lines, language) {
         if (column) column.items.push(member);
         else columns.push({ center, width: member.rect.width, items: [member] });
       }
+      columns.sort((a, b) => b.center - a.center);
       ordered = columns.flatMap((column) => column.items.sort((a, b) => a.rect.y - b.rect.y));
     } else {
-      ordered = [...members].sort((a, b) => (a.rect.y - b.rect.y) || (a.rect.x - b.rect.x));
+      // Agrupa por renglones antes de ordenar: dos trozos del mismo renglón con una "y"
+      // ligeramente distinta ya no se leen en orden equivocado.
+      const byTop = [...members].sort((a, b) => (a.rect.y + a.rect.height / 2) - (b.rect.y + b.rect.height / 2));
+      const rows = [];
+      for (const member of byTop) {
+        const middle = member.rect.y + member.rect.height / 2;
+        const row = rows.find((candidate) => Math.abs(candidate.middle - middle) <= 0.5 * Math.min(candidate.height, member.rect.height));
+        if (row) row.items.push(member);
+        else rows.push({ middle, height: member.rect.height, items: [member] });
+      }
+      ordered = rows.flatMap((row) => row.items.sort((a, b) => a.rect.x - b.rect.x));
     }
     const left = Math.min(...ordered.map((member) => member.rect.x));
     const top = Math.min(...ordered.map((member) => member.rect.y));
     const right = Math.max(...ordered.map((member) => member.rect.x + member.rect.width));
     const bottom = Math.max(...ordered.map((member) => member.rect.y + member.rect.height));
-       return {
-      text: cleanMangaText(ordered.map((member) => member.text).join(joiner), language),
+    return {
+      text: cleanMangaText(joinMangaText(ordered.map((member) => member.text), joiner), language),
       rect: { x: left, y: top, width: right - left, height: bottom - top },
       block: true,
     };
-  }).filter((block) => block.text.length >= 2);
+  });
+  // Tamaño de letra típico del diálogo de la página (mediana), para descartar logos y títulos gigantes.
+  const glyphs = items.map((item) => glyph(item.rect)).sort((a, b) => a - b);
+  const typicalGlyph = glyphs[Math.floor(glyphs.length / 2)] ?? 0;
+  // Descarta ruido: un solo carácter, o en inglés trozos sin ninguna palabra de 2+ letras.
+  return blocks.filter((block) => {
+    if (block.text.length < 2) return false;
+    // Kanji grande suelto (p. ej. el 鶴 del uniforme) o rótulo de 2 caracteres muy grande: es dibujo, no diálogo.
+    const blockGlyph = Math.min(block.rect.width, block.rect.height);
+    if ((language === "ja" || language === "zh") && block.text.length <= 2 && typicalGlyph > 0 && blockGlyph > typicalGlyph * 2.5) return false;
+    if (language === "en" && !/[A-Za-z]{2,}/.test(block.text)) return false;
+    // Onomatopeyas japonesas sueltas (solo katakana repetido, p. ej. "ドドド") no son diálogo.
+    if ((language === "ja" || language === "zh") && /^([\u30A0-\u30FF])\1{2,}[ー!?…]*$/.test(block.text)) return false;
+    return true;
+  });
 }
 // ===== Cadena de motores de traducción: Azure (si hay clave) → Google → Lingva → MyMemory → modelo offline =====
 const AZURE_SIGNUP_URL = "https://portal.azure.com/#create/Microsoft.CognitiveServicesTextTranslation";
@@ -902,6 +1243,7 @@ async function translateWithChain(lines, explicitSource, offlineSource, mode) {
     const texts = pending.map((index) => lines[index]);
     try {
       const output = await runChainEngine(engine, texts, explicitSource, offlineSource);
+      console.log(`[Seelens] ${engineLabel(engine)} tradujo ${output.filter(Boolean).length} de ${texts.length} líneas`);
       let stored = false;
       output.forEach((result, position) => {
         if (!result) return;
@@ -927,6 +1269,7 @@ async function translateWithChain(lines, explicitSource, offlineSource, mode) {
       pending = pending.filter((index) => !results[index]);
     } catch (error) {
       failures.push(`${engineLabel(engine)}: ${shortEngineError(engine, error)}`);
+            console.warn(`[Seelens] ${engineLabel(engine)} falló: ${shortEngineError(engine, error)}`);
       if (engine !== "offline") chainCooldownUntil[engine] = Date.now() + cooldownFor(engine, error);
     }
   }
@@ -957,6 +1300,34 @@ function registerCaptureHandlers() {
     if (!isMainWindowSender(event)) throw new Error("Solicitud de captura no autorizada.");
     return canCaptureBehindWindow();
   });
+  
+  ipcMain.on("desktop:set-window-resizable", (event, resizable) => {
+    if (!isMainWindowSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    if (typeof resizable === "boolean") {
+      mainWindow.setResizable(resizable);
+    }
+  });
+
+  ipcMain.handle("desktop:save-jpg", async (event, dataUrl, defaultFileName) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    const match = /^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl);
+    if (!match) throw new Error("Imagen JPG no válida.");
+
+    const safeName = String(defaultFileName || "SeeLens-captura").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
+    const result = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: path.join(app.getPath("pictures"), `${safeName}.jpg`),
+      filters: [{ name: "Imagen JPEG", extensions: ["jpg", "jpeg"] }],
+    });
+
+    if (result.canceled || !result.filePath) {
+      return false; // El usuario presionó Cancelar
+    }
+
+    await fs.promises.writeFile(result.filePath, Buffer.from(match[1], "base64"));
+    return true; // Guardado realmente en disco
+  });
+
+
   ipcMain.handle("ocr-image", async (event, dataUrl) => {
     if (!isMainWindowSender(event)) throw new Error("Solicitud OCR no autorizada.");
     if (process.platform !== "win32") throw new Error("El OCR nativo requiere Windows 10/11.");
@@ -1225,7 +1596,13 @@ $output = [PSCustomObject]@{
       return;
     }
     translationEnabled = enabled;
+    if (enabled && mainWindow) {
+      startGlobalWheelListener(mainWindow);
+    } else {
+      stopGlobalWheelListener();
+    }
   });
+
   ipcMain.on("desktop:set-translation-panel-bounds", (event, bounds) => {
     if (!isMainWindowSender(event)) return;
     if (bounds === null) {
@@ -1363,6 +1740,63 @@ $output = [PSCustomObject]@{
     if (!isMainWindowSender(event)) return;
     void shell.openExternal(AZURE_SIGNUP_URL);
   });
+    // ===== Motor Gemini del Modo Manga =====
+  ipcMain.handle("desktop:manga-gemini", async (event, dataUrl, options) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    return geminiManga.translateMangaPage(dataUrl, mangaLanguage, {
+      quality: options?.quality === true,
+      manual: options?.manual !== false,
+    });
+  }); 
+  ipcMain.handle("desktop:gemini-status", (event) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    return geminiManga.status();
+  });
+  ipcMain.handle("desktop:gemini-save", async (event, key) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    return geminiManga.saveKey(key);
+  });
+  ipcMain.handle("desktop:gemini-clear", (event) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    geminiManga.clearKey();
+  });
+  ipcMain.on("desktop:gemini-signup", (event) => {
+    if (!isMainWindowSender(event)) return;
+    void shell.openExternal(geminiManga.GEMINI_SIGNUP_URL);
+  });
+  
+    registerGeminiKeyWindow({
+    getMainWindow: () => mainWindow,
+    isMainWindowSender,
+    geminiManga,
+  });
+  registerAzureKeyWindow({
+    getMainWindow: () => mainWindow,
+    isMainWindowSender,
+    azure: {
+      signupUrl: AZURE_SIGNUP_URL,
+      status: () => {
+        const settings = loadAzureSettings();
+        return { configured: Boolean(settings), region: settings ? settings.region : "" };
+      },
+      save: async (key, region) => {
+        const cleanKey = typeof key === "string" ? key.replace(/\s+/g, "") : "";
+        const cleanRegion = typeof region === "string" ? region.trim().toLowerCase() : "";
+        if (!/^[\w-]{16,200}$/.test(cleanKey)) return { ok: false, message: "La clave no parece válida. Cópiala completa desde Azure." };
+        if (!/^[a-z0-9-]{3,40}$/.test(cleanRegion)) return { ok: false, message: "La región no parece válida (por ejemplo: eastus)." };
+        const result = await testAzureSettings(cleanKey, cleanRegion);
+        if (!result.ok) return result;
+        try {
+          saveAzureSettings(cleanKey, cleanRegion);
+        } catch (error) {
+          return { ok: false, message: error.message };
+        }
+        return result;
+      },
+      clear: () => clearAzureSettings(),
+    },
+  });
+
   ipcMain.on("desktop:set-translation-mode", (event, mode) => {
     if (!isMainWindowSender(event)) return;
     if (!["auto", "online", "offline"].includes(mode)) {
@@ -1371,9 +1805,12 @@ $output = [PSCustomObject]@{
     }
     translationMode = mode;
   });
-  ipcMain.on("desktop:set-manga-language", (event, language) => {
+    ipcMain.on("desktop:set-manga-language", (event, language) => {
     if (!isMainWindowSender(event)) return;
-    mangaLanguage = ["ja", "en", "ko", "zh"].includes(language) ? language : null;
+    const next = ["ja", "en"].includes(language) ? language : null;
+    // Cambiar de idioma o apagar el modo manga borra el contexto del capítulo.
+    if (next !== mangaLanguage) geminiManga.resetContext();
+    mangaLanguage = next;
   });
   ipcMain.on("desktop:set-window-shape", (event, rects) => {
     if (!isMainWindowSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
@@ -1635,16 +2072,18 @@ function createWindow() {
     }
   };
   win.once("ready-to-show", showWhenReady);
-  win.once("close", () => {
+    win.once("close", () => {
     if (!win || win.isDestroyed()) return;
     if (windowInteractionTimer) clearTimeout(windowInteractionTimer);
     windowInteractionTimer = undefined;
     windowInteractionActive = false;
     stopLiveCapture();
+    stopGlobalWheelListener(); // <-- Agrega esta línea
     win.removeListener("ready-to-show", showWhenReady);
     win.setContentProtection(false);
     discardRecordingSaves(win.webContents);
   });
+
   win.once("closed", () => {
     if (mainWindow === win) {
       mainWindow = undefined;
@@ -1669,3 +2108,5 @@ app.whenReady().then(() => {
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
+
+

@@ -1,3 +1,4 @@
+// ARCHIVO: src/types/desktop.d.ts  (versión con Gemini)
 export type DesktopOcrLine = {
   text: string;
   rect: { x: number; y: number; width: number; height: number };
@@ -34,6 +35,27 @@ export type DesktopTranslatedLine = DesktopOcrLine & {
   translatedText: string;
 };
 
+// Resultado del motor Gemini del Modo Manga (OCR + globos + traducción en un paso).
+export type DesktopMangaGeminiResult =
+  | {
+    handled: true;
+    engine: "gemini";
+    tier: "fast" | "quality";
+    model: string;
+    imageWidth: number;
+    imageHeight: number;
+    sourceLanguage: string;
+    lines: Array<DesktopTranslatedLine & { block?: boolean }>;
+  }
+  | { handled: false; reason: string };
+
+export type DesktopGeminiStatus = {
+  configured: boolean;
+  model: string;
+  coolingDown: boolean;
+  lastError: string;
+};
+
 declare global {
   interface Window {
     desktopBridge?: {
@@ -55,7 +77,17 @@ declare global {
       azureSave: (key: string, region: string) => Promise<{ ok: boolean; message: string }>;
       azureClear: () => Promise<void>;
       azureSignup: () => void;
+      azureOpenKeyWindow?: () => void;
+      onAzureStatusChanged?: (callback: (status: { configured: boolean; region: string }) => void) => () => void;
       setMangaLanguage: (language: string | null) => void;
+      mangaGeminiTranslate?: (dataUrl: string, options?: { quality?: boolean; manual?: boolean }) => Promise<DesktopMangaGeminiResult>;
+      geminiStatus?: () => Promise<DesktopGeminiStatus>;
+      geminiSave?: (key: string) => Promise<{ ok: boolean; message: string }>;
+      geminiSaveFromClipboard?: () => Promise<{ ok: boolean; message: string }>;
+      geminiClear?: () => Promise<void>;
+      geminiSignup?: () => void;
+      geminiOpenKeyWindow?: () => void;
+      onGeminiStatusChanged?: (callback: (status: DesktopGeminiStatus) => void) => () => void;
       close: () => void;
       setTranslationEnabled: (enabled: boolean) => void;
       setTranslationPanelBounds: (bounds: { x: number; y: number; width: number; height: number } | null) => void;

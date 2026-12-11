@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>SeeLens · Clave de Gemini</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px; font: 14px "Segoe UI", system-ui, sans-serif; background: #18181b; color: #f4f4f5; }
+  h1 { margin: 0 0 6px; font-size: 17px; }
+  p { margin: 0 0 12px; color: #a1a1aa; line-height: 1.45; }
+  .state { display: inline-block; margin-bottom: 14px; padding: 3px 10px; border-radius: 999px; font-size: 12px; background: #3f3f46; }
+  .state.on { background: #14532d; color: #bbf7d0; }
+  label { display: block; margin-bottom: 6px; font-size: 13px; color: #d4d4d8; }
+  input { width: 100%; padding: 9px 10px; border: 1px solid #52525b; border-radius: 8px; background: #27272a; color: #fff; font-size: 14px; }
+  input:focus { outline: 2px solid #f59e0b; border-color: transparent; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  button { padding: 9px 12px; border: 1px solid #52525b; border-radius: 8px; background: #3f3f46; color: #fff; font-size: 13px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #52525b; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { flex: 1; background: #d97706; border-color: #d97706; }
+  button.primary:hover:not(:disabled) { background: #b45309; }
+  button.link { width: 100%; text-align: left; margin-bottom: 14px; }
+  #message { min-height: 20px; margin-top: 12px; color: #e4e4e7; }
+</style>
+</head>
+<body>
+  <h1>Manga con IA (Gemini)</h1>
+  <p>Solo en Modo Manga: Gemini lee los globos, los agrupa y los traduce con contexto. Si falla o se agota la cuota, SeeLens usa el OCR de Windows automáticamente.</p>
+  <span id="state" class="state">Comprobando…</span>
+  <button id="signup" class="link" type="button">1. Crear clave gratis en Google AI Studio ↗</button>
+  <label for="key">2. Pega aquí tu clave</label>
+  <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="AIza…">
+  <div class="row">
+    <button id="save" class="primary" type="button" disabled>3. Probar y guardar</button>
+    <button id="clear" type="button" hidden>Quitar</button>
+    <button id="close" type="button">Cerrar</button>
+  </div>
+  <div id="message" role="status"></div>
+<script>
+  const bridge = window.geminiKeyBridge;
+  const $ = (id) => document.getElementById(id);
+  const keyInput = $("key");
+
+  function showStatus(status) {
+    $("state").textContent = status.configured ? `Activado · ${status.model}` : "Sin clave";
+    $("state").className = status.configured ? "state on" : "state";
+    $("clear").hidden = !status.configured;
+    if (status.lastError) $("message").textContent = `Último error: ${status.lastError}`;
+  }
+
+  async function refresh() {
+    try { showStatus(await bridge.status()); } catch (error) { $("message").textContent = String(error.message ?? error); }
+  }
+
+  keyInput.addEventListener("input", () => { $("save").disabled = !keyInput.value.trim(); });
+  keyInput.addEventListener("keydown", (event) => { if (event.key === "Enter" && !$("save").disabled) $("save").click(); });
+  $("signup").addEventListener("click", () => bridge.signup());
+  $("close").addEventListener("click", () => bridge.close());
+
+  $("save").addEventListener("click", async () => {
+    $("save").disabled = true;
+    $("message").textContent = "Probando la clave…";
+    try {
+      const result = await bridge.save(keyInput.value.trim());
+      $("message").textContent = result.message;
+      if (result.ok) keyInput.value = "";
+      await refresh();
+    } catch (error) {
+      $("message").textContent = String(error.message ?? error);
+    } finally {
+      $("save").disabled = !keyInput.value.trim();
+    }
+  });
+
+  $("clear").addEventListener("click", async () => {
+    await bridge.clear();
+    $("message").textContent = "Clave eliminada. El Modo Manga vuelve a usar el OCR de Windows.";
+    await refresh();
+  });
+
+  void refresh();
+  keyInput.focus();
+</script>
+</body>
+</html>

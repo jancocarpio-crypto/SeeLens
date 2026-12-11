@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>SeeLens · Clave de Azure</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px; font: 14px "Segoe UI", system-ui, sans-serif; background: #18181b; color: #f4f4f5; }
+  h1 { margin: 0 0 6px; font-size: 17px; }
+  p { margin: 0 0 12px; color: #a1a1aa; line-height: 1.45; }
+  .state { display: inline-block; margin-bottom: 14px; padding: 3px 10px; border-radius: 999px; font-size: 12px; background: #3f3f46; }
+  .state.on { background: #1e3a8a; color: #bfdbfe; }
+  label { display: block; margin: 10px 0 6px; font-size: 13px; color: #d4d4d8; }
+  input { width: 100%; padding: 9px 10px; border: 1px solid #52525b; border-radius: 8px; background: #27272a; color: #fff; font-size: 14px; }
+  input:focus { outline: 2px solid #3b82f6; border-color: transparent; }
+  .row { display: flex; gap: 8px; margin-top: 14px; }
+  button { padding: 9px 12px; border: 1px solid #52525b; border-radius: 8px; background: #3f3f46; color: #fff; font-size: 13px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #52525b; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { flex: 1; background: #2563eb; border-color: #2563eb; }
+  button.primary:hover:not(:disabled) { background: #1d4ed8; }
+  button.link { width: 100%; text-align: left; }
+  #message { min-height: 20px; margin-top: 12px; color: #e4e4e7; }
+</style>
+</head>
+<body>
+  <h1>Acelerar con Azure</h1>
+  <p>Azure tiene un plan gratuito con cuota mensual propia. Cada persona usa su clave, que se guarda cifrada en este equipo.</p>
+  <span id="state" class="state">Comprobando…</span>
+  <button id="signup" class="link" type="button">1. Crear cuenta y recurso Translator en Azure ↗</button>
+  <p style="margin-top:10px">2. En el recurso, abre “Claves y punto de conexión” y copia una clave y la región.</p>
+  <label for="key">Clave</label>
+  <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Clave de Azure">
+  <label for="region">Región</label>
+  <input id="region" type="text" autocomplete="off" spellcheck="false" placeholder="por ejemplo: eastus">
+  <div class="row">
+    <button id="save" class="primary" type="button" disabled>3. Probar y guardar</button>
+    <button id="clear" type="button" hidden>Quitar</button>
+    <button id="close" type="button">Cerrar</button>
+  </div>
+  <div id="message" role="status"></div>
+<script>
+  const bridge = window.azureKeyBridge;
+  const $ = (id) => document.getElementById(id);
+  const keyInput = $("key");
+  const regionInput = $("region");
+
+  function updateSave() {
+    $("save").disabled = !keyInput.value.trim() || !regionInput.value.trim();
+  }
+
+  async function refresh() {
+    try {
+      const status = await bridge.status();
+      $("state").textContent = status.configured ? `Activado · ${status.region}` : "Sin clave";
+      $("state").className = status.configured ? "state on" : "state";
+      $("clear").hidden = !status.configured;
+      if (status.region && !regionInput.value) regionInput.value = status.region;
+      updateSave();
+    } catch (error) {
+      $("message").textContent = String(error.message ?? error);
+    }
+  }
+
+  for (const input of [keyInput, regionInput]) {
+    input.addEventListener("input", updateSave);
+    input.addEventListener("keydown", (event) => { if (event.key === "Enter" && !$("save").disabled) $("save").click(); });
+  }
+  $("signup").addEventListener("click", () => bridge.signup());
+  $("close").addEventListener("click", () => bridge.close());
+
+  $("save").addEventListener("click", async () => {
+    $("save").disabled = true;
+    $("message").textContent = "Probando la clave…";
+    try {
+      const result = await bridge.save(keyInput.value.replace(/\s+/g, ""), regionInput.value.trim());
+      $("message").textContent = result.message;
+      if (result.ok) keyInput.value = "";
+      await refresh();
+    } catch (error) {
+      $("message").textContent = String(error.message ?? error);
+      updateSave();
+    }
+  });
+
+  $("clear").addEventListener("click", async () => {
+    await bridge.clear();
+    $("message").textContent = "Clave eliminada.";
+    await refresh();
+  });
+
+  void refresh();
+  keyInput.focus();
+</script>
+</body>
+</html>
