@@ -102,20 +102,26 @@ function stopGlobalWheelListener() {
 let translationPanelBounds;
 let translationMode = "auto";
 let mangaLanguage = null;
-let mangaTargetLanguage = "es"; // idioma al que se traduce en modo manga
-const MANGA_LANGUAGE_PAIRS = {
-  "ja-es": { source: "ja", target: "es" },
-  "en-es": { source: "en", target: "es" },
-  "ja-en": { source: "ja", target: "en" },
-  ja: { source: "ja", target: "es" }, // valores antiguos
-  en: { source: "en", target: "es" },
-};
-// Fuera del modo manga siempre se traduce al español.
+// ===== Idiomas de la traducción normal (el modo manga siempre traduce a español) =====
+
+let translationSourceLanguage = "en"; // el origen SIEMPRE está definido
+let translationTargetLanguage = "es";
+
 function currentTargetLanguage() {
-  return mangaLanguage ? mangaTargetLanguage : "es";
+  return mangaLanguage ? "es" : translationTargetLanguage;
 }
-// Las traducciones al español conservan la clave antigua (no se pierde tu caché).
-function translationCacheKey(line, target = currentTargetLanguage()) {
+function currentSourceLanguage() {
+  return mangaLanguage || translationSourceLanguage;
+}
+// El chino cambia de código según el motor; el resto de idiomas se usa tal cual.
+function engineTargetCode(engine, code) {
+  if (code === "zh") return engine === "azure" ? "zh-Hans" : "zh-CN";
+  return code;
+}
+
+// Las traducciones al español conservan la clave antigua (no se pierde la caché).
+function translationCacheKey(line) {
+  const target = currentTargetLanguage();
   return target === "es" ? line : `${target}::${line}`;
 }
 let googleTranslateCooldownUntil = 0;
@@ -148,10 +154,12 @@ function isMainWindowSender(event) {
 }
 
 async function requestGoogleTranslation(text) {
+  const source = currentSourceLanguage();
+  const target = currentTargetLanguage();
   const url = new URL("https://translate.googleapis.com/translate_a/single");
   url.searchParams.set("client", "gtx");
-  url.searchParams.set("sl", mangaLanguage === "zh" ? "zh-CN" : mangaLanguage ?? "auto");
-  url.searchParams.set("tl", "es");
+  url.searchParams.set("sl", source === "zh" ? "zh-CN" : source);
+  url.searchParams.set("tl", engineTargetCode("google", target));
   url.searchParams.set("dt", "t");
   url.searchParams.set("q", text);
   const controller = new AbortController();
@@ -181,7 +189,7 @@ async function requestGoogleTranslation(text) {
     const sourceLanguage = typeof payload[2] === "string"
       ? payload[2].toLowerCase().split("-")[0]
       : "und";
-    return { translatedText, sourceLanguage, targetLanguage: "es" };
+    return { translatedText, sourceLanguage, targetLanguage: target };
   } catch (error) {
     if (controller.signal.aborted) {
       const timeoutError = new Error("La solicitud a Google Translate superó el tiempo de espera.");
@@ -364,11 +372,12 @@ async function loadOfflinePipeline(packId, options = {}) {
 
 async function translateOffline(text, sourceLanguage) {
   const rawLang = String(sourceLanguage || "").toLowerCase().split("-")[0]; const normalizedLanguage = (!rawLang || rawLang === "und" || rawLang === "auto") ? "en" : rawLang;
+  const target = currentTargetLanguage();
   const selectedEntry = Object.entries(offlineLanguagePacks)
-    .find(([, pack]) => pack.sourceLanguage === normalizedLanguage);
+    .find(([, pack]) => pack.sourceLanguage === normalizedLanguage && pack.targetLanguage === target);
   const selectedPackId = selectedEntry?.[0];
   if (!selectedPackId) {
-    throw new Error(`No hay un paquete Offline compatible con el idioma "${normalizedLanguage || "desconocido"}".`);
+    throw new Error(`No hay un paquete Offline para ${normalizedLanguage} → ${target}.`);
   }
   if (!isModelDownloaded(offlineLanguagePacks[selectedPackId].modelId)) {
     throw new Error(`El paquete ${offlineLanguagePacks[selectedPackId].name} no está descargado.`);
@@ -884,17 +893,10 @@ function groupMangaLines(lines, language) {
     return true;
   });
 }
-// ===== Cadena de motores de traducción: Azure (si hay clave) → Google → Lingva → MyMemory → modelo offline =====
+// ===== Cadena de motores de traducción: Azure (si hay clave) → Google → MyMemory → modelo offline =====
 const AZURE_SIGNUP_URL = "https://portal.azure.com/#create/Microsoft.CognitiveServicesTextTranslation";
-// Instancias públicas de Lingva (las mantienen voluntarios; puede que alguna ya no funcione). Puedes editar esta lista.
-const LINGVA_INSTANCES = [
-  "https://lingva.ml",
-  "https://lingva.thedaviddelta.com",
-  "https://lingva.lunar.icu",
-  "https://translate.plausibility.cloud",
-];
-const chainCooldownUntil = { azure: 0, google: 0, lingva: 0, mymemory: 0 };
-const lingvaInstanceCooldownUntil = new Map();
+
+const chainCooldownUntil = { azure: 0, google: 0, mymemory: 0 };
 const chainCacheLimit = 5000;
 let azureSettings = null;
 let chainCache;
@@ -909,7 +911,7 @@ function engineLanguageCode(engine, language) {
 }
 
 function engineLabel(engine) {
-  return { azure: "Azure", google: "Google", lingva: "Lingva", mymemory: "MyMemory", offline: "Modelo offline" }[engine] ?? engine;
+  return { azure: "Azure", google: "Google", mymemory: "MyMemory", offline: "Modelo offline" }[engine] ?? engine;
 }
 
 function shortEngineError(engine, error) {
@@ -923,7 +925,7 @@ function shortEngineError(engine, error) {
 function cooldownFor(engine, error) {
   if (engine === "azure" && (error?.status === 401 || error?.status === 403)) return 30 * 60 * 1000;
   if (error?.quota) return 3 * 60 * 60 * 1000;
-  if (error?.status === 429) return 2 * 60 * 1000;
+  if (error?.status === 429) return (engine === "google" ? 15 : 2) * 60 * 1000;
   return 60 * 1000;
 }
 
@@ -1055,7 +1057,7 @@ function clearAzureSettings() {
 async function requestAzure(texts, from, settings) {
   const url = new URL("https://api.cognitive.microsofttranslator.com/translate");
   url.searchParams.set("api-version", "3.0");
-  url.searchParams.set("to", "es");
+  url.searchParams.set("to", engineTargetCode("azure", currentTargetLanguage()));
   if (from) url.searchParams.set("from", from);
   const headers = {
     "Content-Type": "application/json; charset=UTF-8",
@@ -1074,7 +1076,7 @@ async function requestAzure(texts, from, settings) {
     return {
       translatedText: translated.trim(),
       sourceLanguage: String(item.detectedLanguage?.language ?? from ?? "und").toLowerCase().split("-")[0],
-      targetLanguage: "es",
+      targetLanguage: currentTargetLanguage(),
     };
   });
 }
@@ -1105,7 +1107,11 @@ async function googleEngine(lines) {
     const joined = await requestGoogleTranslation(lines.join("\n"));
     const parts = joined.translatedText.split(/\r?\n/).map((part) => part.trim());
     if (parts.length === lines.length && parts.every(Boolean)) {
-      return parts.map((translatedText) => ({ translatedText, sourceLanguage: joined.sourceLanguage, targetLanguage: "es" }));
+      return parts.map((translatedText) => ({
+        translatedText,
+        sourceLanguage: joined.sourceLanguage,
+        targetLanguage: joined.targetLanguage,
+      }));
     }
   } catch (error) {
     if (error?.status === 429 || error?.offlineFallback) throw error;
@@ -1113,42 +1119,15 @@ async function googleEngine(lines) {
   return perLine(lines, 2, (line) => requestGoogleTranslation(line));
 }
 
-async function lingvaPiece(piece, source) {
-  const now = Date.now();
-  const available = LINGVA_INSTANCES.filter((base) => (lingvaInstanceCooldownUntil.get(base) ?? 0) <= now);
-  let lastError = new Error("No hay instancias de Lingva disponibles.");
-  for (const base of (available.length ? available : LINGVA_INSTANCES)) {
-    try {
-      const response = await chainFetch(`${base}/api/v1/${source}/es/${encodeURIComponent(piece)}`, {}, 4000);
-      if (!response.ok) throw httpError("Lingva", response);
-      const payload = await response.json();
-      if (typeof payload?.translation !== "string" || !payload.translation.trim()) {
-        throw new Error("Lingva no devolvió una traducción.");
-      }
-      return payload.translation.trim();
-    } catch (error) {
-      lastError = error;
-      lingvaInstanceCooldownUntil.set(base, Date.now() + 5 * 60 * 1000);
-    }
-  }
-  throw lastError;
-}
-
-async function lingvaTranslate(text, explicitSource) {
-  const source = engineLanguageCode("lingva", explicitSource) ?? "auto";
-  const translatedParts = [];
-  for (const piece of splitForLimit(text, 300)) translatedParts.push(await lingvaPiece(piece, source));
-  return { translatedText: translatedParts.join(joinerFor(source)).trim(), sourceLanguage: source === "auto" ? "und" : source, targetLanguage: "es" };
-}
-
 async function myMemoryTranslate(text, explicitSource) {
   const source = engineLanguageCode("mymemory", explicitSource);
+  const target = currentTargetLanguage();
   if (!source) throw new Error("MyMemory necesita conocer el idioma de origen.");
   const translatedParts = [];
   for (const piece of splitForLimit(text, 450)) {
     const url = new URL("https://api.mymemory.translated.net/get");
     url.searchParams.set("q", piece);
-    url.searchParams.set("langpair", `${source}|es`);
+    url.searchParams.set("langpair", `${source}|${engineTargetCode("mymemory", target)}`);
     const response = await chainFetch(url.href, {}, 5000);
     if (!response.ok) throw httpError("MyMemory", response);
     const payload = await response.json();
@@ -1161,7 +1140,7 @@ async function myMemoryTranslate(text, explicitSource) {
     }
     translatedParts.push(decodeBasicEntities(translated.trim()));
   }
-  return { translatedText: translatedParts.join(joinerFor(source)).trim(), sourceLanguage: source.split("-")[0], targetLanguage: "es" };
+  return { translatedText: translatedParts.join(joinerFor(source)).trim(), sourceLanguage: source.split("-")[0], targetLanguage: target };
 }
 
 async function offlineEngine(lines, offlineSource) {
@@ -1173,8 +1152,7 @@ async function offlineEngine(lines, offlineSource) {
 async function runChainEngine(engine, texts, explicitSource, offlineSource) {
   if (engine === "azure") return azureEngine(texts, explicitSource);
   if (engine === "google") return googleEngine(texts);
-  if (engine === "lingva") return perLine(texts, 3, (text) => lingvaTranslate(text, explicitSource));
-  if (engine === "mymemory") return perLine(texts, 2, (text) => myMemoryTranslate(text, explicitSource));
+  if (engine === "mymemory") return perLine(texts, 2, (text) => myMemoryTranslate(text, offlineSource));
   return offlineEngine(texts, offlineSource);
 }
 
@@ -1182,7 +1160,7 @@ function chainOrder(mode) {
   if (mode === "offline") return ["offline"];
   const order = [];
   if (loadAzureSettings()) order.push("azure");
-  order.push("google", "lingva", "mymemory");
+  order.push("google", "mymemory");
   if (mode === "auto") order.push("offline");
   return order;
 }
@@ -1224,22 +1202,34 @@ function saveChainCacheSoon() {
   }, 2000);
 }
 
-// explicitSource: idioma elegido en modo manga (o null). offlineSource: idioma estimado para el modelo offline.
+// explicitSource: idioma de origen elegido por el usuario (siempre definido).
 async function translateWithChain(lines, explicitSource, offlineSource, mode) {
   const cache = loadChainCache();
-  const results = lines.map((line) => cache.get(line) ?? null);
+  const target = currentTargetLanguage();
+  const results = lines.map((line) => {
+    const cached = cache.get(translationCacheKey(line)) ?? null;
+    // Descarta entradas dañadas por un error anterior: traducidas, pero marcadas como ya en el idioma de destino.
+    if (cached && cached.sourceLanguage === cached.targetLanguage
+      && cached.translatedText.trim().toLowerCase() !== line.trim().toLowerCase()) return null;
+    return cached;
+  });
   let pending = results.flatMap((result, index) => (result ? [] : [index]));
   if (pending.length === 0) return results;
 
   const order = chainOrder(mode);
   const now = Date.now();
-  let candidates = order.filter((engine) => engine === "offline" || (chainCooldownUntil[engine] ?? 0) <= now);
-  if (candidates.length === 0) candidates = order;
+  const candidates = order.filter((engine) => engine === "offline" || (chainCooldownUntil[engine] ?? 0) <= now);
+  if (candidates.length === 0) {
+    throw new Error("Los motores en línea están en pausa por exceso de peticiones. Espera unos minutos o descarga un paquete offline.");
+  }
 
   const failures = [];
   for (const engine of candidates) {
     if (pending.length === 0) break;
-    if (engine === "mymemory" && !engineLanguageCode("mymemory", explicitSource)) continue;
+    if (engine === "mymemory") {
+      const mmSource = engineLanguageCode("mymemory", offlineSource);
+      if (!mmSource || mmSource === target) continue;
+    }
     const texts = pending.map((index) => lines[index]);
     try {
       const output = await runChainEngine(engine, texts, explicitSource, offlineSource);
@@ -1252,13 +1242,15 @@ async function translateWithChain(lines, explicitSource, offlineSource, mode) {
         const unchanged = result.translatedText.trim().toLowerCase() === line.trim().toLowerCase();
         const finalResult = {
           ...result,
-          sourceLanguage: unchanged && (engine === "lingva" || engine === "mymemory") ? "es" : result.sourceLanguage,
+          // Si el motor devolvió el mismo texto, la línea ya estaba en el idioma de destino.
+          sourceLanguage: unchanged ? target : result.sourceLanguage,
           engine,
         };
         results[index] = finalResult;
         if (engine !== "offline" && engine !== "mymemory" && isChainCacheable(line)) {
-          cache.delete(line);
-          cache.set(line, finalResult);
+          const key = translationCacheKey(line);
+          cache.delete(key);
+          cache.set(key, finalResult);
           stored = true;
         }
       });
@@ -1269,7 +1261,7 @@ async function translateWithChain(lines, explicitSource, offlineSource, mode) {
       pending = pending.filter((index) => !results[index]);
     } catch (error) {
       failures.push(`${engineLabel(engine)}: ${shortEngineError(engine, error)}`);
-            console.warn(`[Seelens] ${engineLabel(engine)} falló: ${shortEngineError(engine, error)}`);
+      console.warn(`[Seelens] ${engineLabel(engine)} falló: ${shortEngineError(engine, error)}`);
       if (engine !== "offline") chainCooldownUntil[engine] = Date.now() + cooldownFor(engine, error);
     }
   }
@@ -1348,7 +1340,7 @@ function registerCaptureHandlers() {
     const encodedScaledPath = Buffer.from(scaledImagePath, "utf8").toString("base64");
     const script = `
 $ErrorActionPreference = 'Stop'
-$ocrOverride = '${mangaLanguage ?? ""}'
+$ocrOverride = '${currentSourceLanguage()}'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 Add-Type -AssemblyName System.Drawing
@@ -1709,7 +1701,7 @@ $output = [PSCustomObject]@{
     if (!["auto", "online", "offline"].includes(mode)) {
       throw new Error("El modo de traducción no es válido.");
     }
-    const explicitSource = (typeof mangaLanguage !== "undefined" && mangaLanguage) || null;
+    const explicitSource = currentSourceLanguage();
     return translateWithChain(lines, explicitSource, explicitSource ?? sourceLanguage, mode);
   });
   ipcMain.handle("desktop:azure-status", (event) => {
@@ -1805,6 +1797,87 @@ $output = [PSCustomObject]@{
     }
     translationMode = mode;
   });
+
+  ipcMain.on("desktop:set-translation-languages", (event, source, target) => {
+    if (!isMainWindowSender(event)) return;
+    translationSourceLanguage = typeof source === "string" && /^[a-z]{2,3}$/.test(source) ? source : "en";
+    translationTargetLanguage = typeof target === "string" && /^[a-z]{2,3}$/.test(target) ? target : "es";
+  });
+
+  // Idiomas con OCR instalado en Windows = los idiomas "habilitados" del usuario.
+  let ocrLanguagesCache = null;
+  ipcMain.handle("desktop:ocr-languages", async (event) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    if (ocrLanguagesCache) return ocrLanguagesCache;
+    const fallback = ["en", "es"];
+    if (process.platform !== "win32") return fallback;
+    const script = `
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$tags = @([Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag })
+ConvertTo-Json -Compress -InputObject $tags
+`;
+    return new Promise((resolve) => {
+      execFile(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script],
+        { windowsHide: true, timeout: 15000, encoding: "utf8" },
+        (error, stdout) => {
+          if (error) return resolve(fallback);
+          try {
+            const parsed = JSON.parse(String(stdout).trim());
+            const codes = [...new Set((Array.isArray(parsed) ? parsed : [parsed])
+              .map((tag) => String(tag).toLowerCase().split("-")[0])
+              .filter((code) => /^[a-z]{2,3}$/.test(code)))];
+            ocrLanguagesCache = codes.length > 0 ? codes : fallback;
+            resolve(ocrLanguagesCache);
+          } catch {
+            resolve(fallback);
+          }
+        },
+      );
+    });
+  });
+
+  let ocrInstallRunning = false;
+  ipcMain.handle("desktop:install-ocr-language", async (event, code) => {
+    if (!isMainWindowSender(event)) throw new Error("Solicitud no autorizada.");
+    if (process.platform !== "win32") return { ok: false, message: "Solo disponible en Windows." };
+    if (typeof code !== "string" || !/^[a-z]{2,3}$/.test(code)) return { ok: false, message: "Idioma no válido." };
+    if (ocrInstallRunning) return { ok: false, message: "Ya hay una instalación en curso." };
+    ocrInstallRunning = true;
+    try {
+      // Windows busca el paquete exacto (por ejemplo fr-FR): la app no necesita una tabla de idiomas.
+      const inner = `$ErrorActionPreference = 'Stop'
+$cap = Get-WindowsCapability -Online | Where-Object { $_.Name -like 'Language.OCR~~~${code}-*' } | Select-Object -First 1
+if (-not $cap) { exit 3 }
+if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }`;
+      const encoded = Buffer.from(inner, "utf16le").toString("base64");
+      const script = `$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; exit $p.ExitCode`;
+      const exitCode = await new Promise((resolve) => {
+        execFile(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script],
+          { windowsHide: true, timeout: 15 * 60 * 1000 },
+          (error) => resolve(error ? (typeof error.code === "number" ? error.code : 1) : 0),
+        );
+      });
+      ocrLanguagesCache = null; // fuerza a leer de nuevo la lista de idiomas
+      if (exitCode === 3) return { ok: false, message: "Windows no ofrece reconocimiento de texto para ese idioma." };
+      if (exitCode !== 0) {
+        return { ok: false, message: "No se pudo instalar. Acepta el permiso de administrador o usa «Abrir idiomas de Windows»." };
+      }
+      return { ok: true, message: "Idioma instalado." };
+    } finally {
+      ocrInstallRunning = false;
+    }
+  });
+  
+  ipcMain.on("desktop:open-language-settings", (event) => {
+    if (!isMainWindowSender(event)) return;
+    void shell.openExternal("ms-settings:regionlanguage");
+  });
+
     ipcMain.on("desktop:set-manga-language", (event, language) => {
     if (!isMainWindowSender(event)) return;
     const next = ["ja", "en"].includes(language) ? language : null;

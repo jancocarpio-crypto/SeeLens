@@ -165,6 +165,15 @@
       color: var(--muted);
     }
     footer a { color: var(--accent); text-decoration: none; }
+.gallery { margin: 56px 0; }
+.gallery h2 { font-size: 1.5rem; margin-bottom: 8px; text-align: center; }
+.gallery > p { color: #9ca3af; text-align: center; margin-bottom: 28px; }
+.gallery-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; }
+.shot { margin: 0; background: #111114; border: 1px solid #26262b; border-radius: 14px; overflow: hidden; }
+.shot img { display: block; width: 100%; height: auto; }
+.shot figcaption { padding: 12px 16px; font-size: .9rem; color: #b4b4bc; }
+.shot figcaption strong { display: block; color: #fff; margin-bottom: 2px; }
+
   </style>
 </head>
 <body>
@@ -208,6 +217,74 @@
           <p>Graba ventanas o zonas específicas de tu escritorio de forma fluida mientras superpones la traducción en vivo.</p>
         </div>
       </section>
+<section class="gallery">
+  <h2>Así se ve SeeLens</h2>
+  <p>Ejemplos reales de la traducción en pantalla.</p>
+  <div class="gallery-grid">
+    <figure class="shot">
+      <a href="img/interfaz-opciones.jpg" target="_blank" rel="noopener">
+        <img src="img/interfaz-opciones.jpg" alt="Interfaz flotante de SeeLens sobre la pantalla" loading="lazy">
+      </a>
+      <figcaption><strong>Lente flotante</strong>Selecciona el área y activa la traducción.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/manga-ja.jpg" target="_blank" rel="noopener">
+        <img src="img/manga-ja.jpg" alt="Página de manga original en japonés" loading="lazy">
+      </a>
+      <figcaption><strong>Modo manga</strong>Reconoce los globos con IA y el texto original.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/manga-es.jpg" target="_blank" rel="noopener">
+        <img src="img/manga-es.jpg" alt="Página de manga traducida de japonés al español" loading="lazy">
+      </a>
+      <figcaption><strong>Videos y juegos</strong>Traduce los globos con IA y borra el texto original.</figcaption>
+    </figure>
+        <figure class="shot">
+      <a href="img/youtube-en.jpg" target="_blank" rel="noopener">
+        <img src="img/youtube-en.jpg" alt="Video de YouTube" loading="lazy">
+      </a>
+      <figcaption><strong>Título corto</strong>Puedes moverte libremente por la pantalla.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/youtube-es.jpg" target="_blank" rel="noopener">
+        <img src="img/youtube-es.jpg" alt="Traduccion de imagenes de video de YouTube" loading="lazy">
+      </a>
+      <figcaption><strong>Título corto</strong>Traduce todo lo que esta dentro del recuadro.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/pdf-msds.jpg" target="_blank" rel="noopener">
+        <img src="img/pdf-msds.jpg" alt="Descripción de la captura" loading="lazy">
+      </a>
+      <figcaption><strong>Título corto</strong>Archivos PDF bloqueados.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/msds-en.jpg" target="_blank" rel="noopener">
+        <img src="img/msds-en.jpg" alt="Descripción de la captura" loading="lazy">
+      </a>
+      <figcaption><strong>Título corto</strong>Traduce todo o parte del texto, deacuerdo al area de la ventana.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/msds-es.jpg" target="_blank" rel="noopener">
+        <img src="img/msds-es.jpg" alt="Descripción de la captura" loading="lazy">
+      </a>
+      <figcaption><strong>Título corto</strong>Traduccion y captura del area.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/interfaz-lic-en.jpg" target="_blank" rel="noopener">
+        <img src="img/interfaz-lic-en.jpg" alt="Descripción de la captura" loading="lazy">
+      </a>
+      <figcaption><strong>Título corto</strong>Traduce todo loo que esta dentro del area de captura.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="img/interfaz-lic-es.jpg" target="_blank" rel="noopener">
+        <img src="img/interfaz-lic-es.jpg" alt="Descripción de la captura" loading="lazy">
+      </a>
+      <figcaption><strong>Título corto</strong>Traducción de ventanas emergentes.</figcaption>
+    </figure>
+
+
+  </div>
+</section>
 
       <div class="note-box">
         <strong>Nota de instalación en Windows:</strong> Al ejecutar <code>SeeLens-Setup-1.1.3-x64.exe</code> por primera vez, Windows Defender SmartScreen puede mostrar un aviso preventivo por ser un software nuevo independiente. Haz clic en <strong>"Más información"</strong> y luego en <strong>"Ejecutar de todas formas"</strong> para completar la instalación.

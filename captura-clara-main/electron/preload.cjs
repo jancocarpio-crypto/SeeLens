@@ -44,6 +44,11 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     return () => ipcRenderer.removeListener("desktop:azure-status-changed", listener);
   },
   setMangaLanguage: (language) => ipcRenderer.send("desktop:set-manga-language", language),
+  setTranslationLanguages: (source, target) => ipcRenderer.send("desktop:set-translation-languages", source, target),
+  getOcrLanguages: () => ipcRenderer.invoke("desktop:ocr-languages"),
+  installOcrLanguage: (code) => ipcRenderer.invoke("desktop:install-ocr-language", code),
+  openLanguageSettings: () => ipcRenderer.send("desktop:open-language-settings"),
+
   // Motor Gemini del Modo Manga
   mangaGeminiTranslate: (dataUrl, options) => ipcRenderer.invoke("desktop:manga-gemini", dataUrl, options),
   geminiStatus: () => ipcRenderer.invoke("desktop:gemini-status"),

@@ -18,9 +18,9 @@ const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models
 // Cada lista se prueba en orden; si Google retira un modelo (HTTP 404) se salta al siguiente.
 const MODEL_TIERS = {
   // Traducción normal: SOLO Flash-Lite. Si falla, se usa el OCR de Windows.
-  fast: ["gemini-3.5-flash-lite"],
+  fast: ["Basico"],
   // Solo cuando el usuario pulsa "Re-traducir".
-  quality: ["gemini-3.5-flash"],
+  quality: ["FULL"],
 };
 const ALL_MODELS = [...new Set([...MODEL_TIERS.fast, ...MODEL_TIERS.quality])];
 const retiredModels = new Set();

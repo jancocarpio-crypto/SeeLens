@@ -80,6 +80,10 @@ declare global {
       azureOpenKeyWindow?: () => void;
       onAzureStatusChanged?: (callback: (status: { configured: boolean; region: string }) => void) => () => void;
       setMangaLanguage: (language: string | null) => void;
+      setTranslationLanguages: (source: string, target: string) => void;
+      getOcrLanguages: () => Promise<string[]>;
+      installOcrLanguage: (code: string) => Promise<{ ok: boolean; message: string }>;
+      openLanguageSettings: () => void;
       mangaGeminiTranslate?: (dataUrl: string, options?: { quality?: boolean; manual?: boolean }) => Promise<DesktopMangaGeminiResult>;
       geminiStatus?: () => Promise<DesktopGeminiStatus>;
       geminiSave?: (key: string) => Promise<{ ok: boolean; message: string }>;

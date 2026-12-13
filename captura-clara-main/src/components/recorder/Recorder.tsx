@@ -1,6 +1,6 @@
 ﻿import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { Circle, Camera, Crop, Download, Heart, Languages, BookOpen, Sparkles, Zap, Mic, Minus, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
+import { Circle, Camera, ArrowRight, Crop, Download, Heart, Languages, BookOpen, Sparkles, Zap, Mic, Minus, Monitor, Moon, Move, Pause, Play, RotateCcw, Settings2, ShieldCheck, Square, Sun, Video, Volume2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -60,6 +60,40 @@ async function saveDesktopRecording(blob: Blob, fileName: string): Promise<void>
   }
 }
 
+// Los idiomas los genera el navegador: no hay lista escrita a mano.
+const languageNames = typeof Intl !== "undefined" && "DisplayNames" in Intl
+  ? new Intl.DisplayNames(["es"], { type: "language", fallback: "none" })
+  : null;
+const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+const plainText = (text: string) => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const languageLabel = (code: string) => {
+  try {
+    const name = languageNames?.of(code);
+    return name ? capitalize(name) : code.toUpperCase();
+  } catch {
+    return code.toUpperCase();
+  }
+};
+let allLanguagesCache: Array<{ code: string; name: string }> | null = null;
+function allLanguages() {
+  if (allLanguagesCache) return allLanguagesCache;
+  const letters = "abcdefghijklmnopqrstuvwxyz";
+  const list: Array<{ code: string; name: string }> = [];
+  for (const first of letters) {
+    for (const second of letters) {
+      const code = first + second;
+      try {
+        const name = languageNames?.of(code);
+        if (name) list.push({ code, name: capitalize(name) });
+      } catch {
+        // código no válido: se ignora
+      }
+    }
+  }
+  allLanguagesCache = list.sort((a, b) => a.name.localeCompare(b.name, "es"));
+  return allLanguagesCache;
+}
+
 export function Recorder() {
   const [desktopMode] = useState(() => typeof window !== "undefined" && !!window.desktopBridge);
   const [dark, setDark] = useState(true);
@@ -91,6 +125,34 @@ export function Recorder() {
     return () => window.removeEventListener("seelens:gemini-state", update);
   }, []);
   const [mangaLanguage, setMangaLanguage] = useState("ja");
+    const [sourceLanguage, setSourceLanguage] = useState(() => {
+    const saved = typeof window !== "undefined" ? localStorage.getItem("seelens_source_language") : null;
+    return saved && /^[a-z]{2,3}$/.test(saved) ? saved : "es";
+    
+  });
+  const [targetLanguage, setTargetLanguage] = useState(() => {
+    const saved = typeof window !== "undefined" ? localStorage.getItem("seelens_target_language") : null;
+    return saved && /^[a-z]{2,3}$/.test(saved) ? saved : "es";
+  });
+  const [ocrLanguages, setOcrLanguages] = useState<string[]>([]);
+  const [languageMenu, setLanguageMenu] = useState<"source" | "target" | "add" | null>(null);
+  const [installingLanguage, setInstallingLanguage] = useState<string | null>(null);
+  const [languageQuery, setLanguageQuery] = useState("");
+  const [addingLanguage, setAddingLanguage] = useState(false);
+  const [myTargets, setMyTargets] = useState<string[]>(() => {
+    if (typeof window === "undefined") return ["es", "en"];
+    try {
+      const saved = JSON.parse(localStorage.getItem("seelens_target_list") ?? "null");
+      if (Array.isArray(saved)) {
+        const valid = saved.filter((code) => typeof code === "string" && /^[a-z]{2,3}$/.test(code));
+        if (valid.length > 0) return valid;
+      }
+    } catch {
+      // se usa la lista por defecto
+    }
+    return ["es", "en"];
+  });
+      
   const [azureConfigured, setAzureConfigured] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [translationMode, setTranslationMode] = useState<DesktopTranslationMode>(() => {
@@ -153,6 +215,86 @@ export function Recorder() {
     localStorage.setItem("seelens_translation_mode", translationMode);
     window.desktopBridge?.setTranslationMode(translationMode);
   }, [desktopMode, translationMode]);
+  // Idiomas: se guardan, se avisan al proceso principal y se vuelve a escanear.
+  useEffect(() => {
+    if (!desktopMode) return;
+    localStorage.setItem("seelens_source_language", sourceLanguage);
+    localStorage.setItem("seelens_target_language", targetLanguage);
+    window.desktopBridge?.setTranslationLanguages(sourceLanguage, targetLanguage);
+    window.dispatchEvent(new Event("seelens:manga-changed"));
+  }, [desktopMode, sourceLanguage, targetLanguage]);
+
+  // Idiomas con OCR instalado en este equipo.
+  useEffect(() => {
+    if (!desktopMode) return;
+    void window.desktopBridge?.getOcrLanguages()
+      .then(setOcrLanguages)
+      .catch(() => setOcrLanguages(["en", "es"]));
+  }, [desktopMode]);
+
+  // El origen siempre debe ser un idioma con OCR instalado (se prefiere inglés).
+  useEffect(() => {
+    if (ocrLanguages.length > 0 && !ocrLanguages.includes(sourceLanguage)) {
+      const preferred = ["en", ...ocrLanguages].find((code) => ocrLanguages.includes(code) && code !== targetLanguage);
+      setSourceLanguage(preferred ?? ocrLanguages[0] ?? "en");
+    }
+  }, [ocrLanguages, sourceLanguage, targetLanguage]);
+
+  // Origen y destino no pueden ser el mismo idioma.
+   useEffect(() => {
+    if (sourceLanguage === targetLanguage) {
+      const fallback = myTargets.find((code) => code !== sourceLanguage) ?? (sourceLanguage === "es" ? "en" : "es");
+      setTargetLanguage(fallback);
+    }
+  }, [sourceLanguage, targetLanguage, myTargets]);
+ 
+
+  // Cierra la lista al hacer clic fuera.
+  useEffect(() => {
+    if (!languageMenu) return;
+    const close = (event: globalThis.PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("[data-language-menu], [data-language-chip]")) return;
+      setLanguageMenu(null);
+    };
+    document.addEventListener("pointerdown", close, true);
+    return () => document.removeEventListener("pointerdown", close, true);
+  }, [languageMenu]);
+
+  // La lista personal de destinos se guarda, y siempre incluye el destino actual.
+  useEffect(() => {
+    if (!myTargets.includes(targetLanguage)) {
+      setMyTargets((previous) => [...previous, targetLanguage]);
+      return;
+    }
+    localStorage.setItem("seelens_target_list", JSON.stringify(myTargets));
+  }, [myTargets, targetLanguage]);
+
+  const installLanguage = async (code: string) => {
+    const bridge = window.desktopBridge;
+    if (!bridge || installingLanguage) return;
+    setInstallingLanguage(code);
+    try {
+      const result = await bridge.installOcrLanguage(code);
+      const list = await bridge.getOcrLanguages();
+      setOcrLanguages(list);
+      if (result.ok && list.includes(code)) {
+        setSourceLanguage(code);
+        setAddingLanguage(false);
+        setLanguageMenu(null);
+        toast.success(`${languageLabel(code)} instalado y elegido como idioma de origen.`);
+      } else if (result.ok) {
+        toast.warning("Se instaló, pero Windows aún no lo muestra. Reinicia SeeLens e inténtalo de nuevo.");
+      } else {
+        toast.error(result.message);
+      }
+    } catch {
+      toast.error("No se pudo instalar el idioma.");
+    } finally {
+      setInstallingLanguage(null);
+    }
+  };
+  
   useEffect(() => {
     const bridge = window.desktopBridge;
     if (!desktopMode || !bridge) return;
@@ -869,6 +1011,38 @@ export function Recorder() {
                 />
               </div>
 
+              {!mangaMode && (
+                <div className="inline-flex items-center gap-1" style={noDragRegionStyle}>
+                  <button
+                    type="button"
+                    data-language-chip=""
+                    className="inline-flex h-5 min-w-[1.5rem] items-center justify-center rounded border border-white/30 px-1 text-[10px] font-bold leading-none hover:bg-white/10"
+                    title={`Idioma de origen: ${languageLabel(sourceLanguage)}`}
+                    aria-label={`Idioma de origen: ${languageLabel(sourceLanguage)}`}
+                    aria-haspopup="listbox"
+                    aria-expanded={languageMenu === "source"}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={() => { setLanguageQuery(""); setAddingLanguage(false); setLanguageMenu((menu) => (menu === "source" ? null : "source")); }}
+                  >
+                    {sourceLanguage.toUpperCase()}
+                  </button>
+                  <ArrowRight className="size-3 opacity-70" aria-hidden="true" />
+                  <button
+                    type="button"
+                    data-language-chip=""
+                    className="inline-flex h-5 min-w-[1.5rem] items-center justify-center rounded border border-white/30 px-1 text-[10px] font-bold leading-none hover:bg-white/10"
+                    title={`Idioma de destino: ${languageLabel(targetLanguage)}`}
+                    aria-label={`Idioma de destino: ${languageLabel(targetLanguage)}`}
+                    aria-haspopup="listbox"
+                    aria-expanded={languageMenu === "target"}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={() => { setLanguageQuery(""); setAddingLanguage(false); setLanguageMenu((menu) => (menu === "target" ? null : "target")); }}
+                  >
+                    {targetLanguage.toUpperCase()}
+                  </button>
+                </div>
+              )}
+
               {mangaMode && geminiPage.pending && (
                 <button
                   type="button"
@@ -973,6 +1147,151 @@ export function Recorder() {
             </div>
           </div>
         </header >
+
+                {languageMenu && !mangaMode && (() => {
+          const isSource = languageMenu === "source";
+          const other = isSource ? targetLanguage : sourceLanguage;
+          const current = isSource ? sourceLanguage : targetLanguage;
+          const mine = isSource ? ocrLanguages : myTargets;
+          const myList = (isSource && ocrLanguages.length === 0 ? [sourceLanguage] : mine).filter((code) => code !== other);
+          const query = plainText(languageQuery.trim());
+          const addable = addingLanguage
+            ? allLanguages().filter(({ code, name }) => (
+              code !== other
+              && !mine.includes(code)
+              && (!query || plainText(name).includes(query) || code.includes(query))
+            ))
+            : [];
+          return (
+            <div className="absolute inset-x-0 top-12 z-[100] flex justify-center bg-transparent px-2 pt-1.5 pointer-events-none">
+              <div
+                data-language-menu=""
+                role="dialog"
+                aria-label={isSource ? "Idioma de origen" : "Idioma de destino"}
+                className="electron-interactive flex max-h-[calc(100vh-4rem)] w-64 flex-col rounded-xl border border-white/15 bg-zinc-900/95 p-1 text-xs text-white shadow-xl pointer-events-auto"
+              >
+                {addingLanguage ? (
+                  <>
+                    
+                    <p className="px-2 pb-1 text-[10px] opacity-60">
+                      {isSource
+                        ? "Instala el reconocimiento de texto de tu idioma. Windows pedirá permiso de administrador."
+                        : "Añade el idioma al que quieres traducir."}
+                    </p>
+                    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+                      {addable.map(({ code, name }) => (
+                        <button
+                          key={code}
+                          type="button"
+                          disabled={isSource && installingLanguage !== null}
+                          style={noDragRegionStyle}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left hover:bg-white/10 disabled:opacity-50"
+                          onClick={() => {
+                            if (isSource) {
+                              void installLanguage(code);
+                            } else {
+                              setMyTargets((previous) => (previous.includes(code) ? previous : [...previous, code]));
+                              setTargetLanguage(code);
+                              setAddingLanguage(false);
+                              setLanguageMenu(null);
+                            }
+                          }}
+                        >
+                          <span>{name}</span>
+                          <span className="rounded bg-white/15 px-2 py-0.5 text-[10px] font-semibold">
+                            {isSource ? (installingLanguage === code ? "Instalando…" : "Instalar") : "Añadir"}
+                          </span>
+                        </button>
+                      ))}
+ 
+                      
+                    </div>
+                    <div className="mt-1 border-t border-white/10 pt-1">
+                      {isSource && (
+                        <>
+                          <button
+                            type="button"
+                            style={noDragRegionStyle}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            className="w-full rounded-md px-2 py-1.5 text-left hover:bg-white/10"
+                            onClick={() => window.desktopBridge?.openLanguageSettings()}
+                          >
+                            Abrir idiomas de Windows
+                          </button>
+                          <button
+                            type="button"
+                            style={noDragRegionStyle}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            className="w-full rounded-md px-2 py-1.5 text-left hover:bg-white/10"
+                            onClick={() => { setAddingLanguage(false); setLanguageMenu(null); setOfflineManagerOpen(true); }}
+                          >
+                            Paquetes de traducción offline
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        style={noDragRegionStyle}
+                        onPointerDown={(event) => event.stopPropagation()}
+                        className="w-full rounded-md px-2 py-1.5 text-left opacity-70 hover:bg-white/10"
+                        onClick={() => { setAddingLanguage(false); setLanguageQuery(""); }}
+                      >
+                        ← Volver
+                      </button>
+                    </div>
+
+                  </>
+                ) : (
+                  <>
+                    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+                      {myList.map((code) => {
+                        const selected = current === code;
+                        return (
+                          <div key={code} className="flex items-center">
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              className={`flex flex-1 items-center justify-between rounded-md px-2 py-1.5 text-left hover:bg-white/10 ${selected ? "bg-white/10 font-semibold" : ""}`}
+                              onClick={() => {
+                                if (isSource) setSourceLanguage(code);
+                                else setTargetLanguage(code);
+                                setLanguageMenu(null);
+                              }}
+                            >
+                              <span>{languageLabel(code)}</span>
+                              <span className="text-[10px] opacity-60">{code.toUpperCase()}</span>
+                            </button>
+                            {!isSource && myTargets.length > 1 && !selected && (
+                              <button
+                                type="button"
+                                className="rounded-md px-2 py-1.5 opacity-50 hover:bg-white/10 hover:opacity-100"
+                                title="Quitar de mi lista"
+                                aria-label={`Quitar ${languageLabel(code)} de mi lista`}
+                                onClick={() => setMyTargets((previous) => previous.filter((item) => item !== code))}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      className="mt-1 w-full rounded-md border-t border-white/10 px-2 py-1.5 text-left font-semibold hover:bg-white/10"
+                      onClick={() => { setLanguageQuery(""); setAddingLanguage(true); }}
+                    >
+                      + Añadir idioma…
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
         {audioSettingsOpen && (
           <div className="absolute inset-x-0 top-12 z-[100] flex justify-end bg-transparent px-2 pt-1.5 pointer-events-none">
             <div data-audio-settings="" className="electron-interactive w-72 max-h-[calc(100vh-4rem)] overflow-y-auto overscroll-contain rounded-xl border border-white/15 bg-zinc-900/95 p-3 text-white shadow-xl pointer-events-auto">
