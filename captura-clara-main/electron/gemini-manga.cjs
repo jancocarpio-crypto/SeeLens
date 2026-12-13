@@ -18,9 +18,9 @@ const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models
 // Cada lista se prueba en orden; si Google retira un modelo (HTTP 404) se salta al siguiente.
 const MODEL_TIERS = {
   // Traducción normal: SOLO Flash-Lite. Si falla, se usa el OCR de Windows.
-  fast: ["Basico"],
+  fast: ["gemini-3.5-flash-lite"],
   // Solo cuando el usuario pulsa "Re-traducir".
-  quality: ["FULL"],
+  quality: ["gemini-3.5-flash"],
 };
 const ALL_MODELS = [...new Set([...MODEL_TIERS.fast, ...MODEL_TIERS.quality])];
 const retiredModels = new Set();
@@ -70,6 +70,12 @@ function persist(key) {
 function modelFor(tier) {
   return MODEL_TIERS[tier].find((model) => !retiredModels.has(model)) ?? null;
 }
+function displayLabelFor(tier) {
+  const model = modelFor(tier);
+  if (!model) return "-";
+  return tier === "fast" ? "Básico" : "FULL";
+}
+
 
 function clearKey() {
   try {
@@ -88,7 +94,7 @@ function status() {
   const current = loadSettings();
   return {
     configured: Boolean(current),
-    model: current ? `${modelFor("fast") ?? "—"} + HD ${modelFor("quality") ?? "—"}` : "",
+    model: current ? `${displayLabelFor("fast")} + HD ${displayLabelFor("quality")}` : "",
     fastModel: modelFor("fast") ?? "",
     qualityModel: modelFor("quality") ?? "",
     coolingDown: cooldownUntil.fast > Date.now(),
@@ -173,7 +179,7 @@ async function saveKey(rawKey) {
       resultCache.clear();
       return {
         ok: true,
-        message: `Clave válida. Normal: ${modelFor("fast") ?? "—"} · Re-traducir HD: ${modelFor("quality") ?? "—"}.`,
+        message: `Clave válida. Normal: ${displayLabelFor("fast")} · Re-traducir HD: ${displayLabelFor("quality")}`,
       };
     } catch (error) {
       if (error.message?.includes("cifrado")) return { ok: false, message: error.message };
